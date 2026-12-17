@@ -1,0 +1,137 @@
+"""Every test runs in a sandbox: its own HOME, XDG_CONFIG_HOME, dev folder and state folder,
+a fake boot ID, and a PATH that finds only fakes (herdr, grove, systemctl) before anything real.
+Nothing here reboots, installs a real unit, or arms a real hook."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+FAKE_HERDR = """#!{py}
+import os, sys
+d = os.environ["FAKE_DIR"]
+def touch(n): open(os.path.join(d, n), "w").close()
+def has(n): return os.path.exists(os.path.join(d, n))
+with open(os.path.join(d, "herdr.log"), "a") as f: f.write(" ".join(sys.argv[1:]) + "\\n")
+a = sys.argv[1:]
+if a[:2] == ["status", "server"]:
+    if has("server_up"):
+        print("status: running"); sys.exit(0)
+    if has("server_started") and not has("never_up"):
+        touch("server_up")  # ready on the poll after it was started
+    print("status: not running"); sys.exit(1)
+if a[:1] == ["server"]:
+    touch("server_started"); sys.exit(0)
+sys.exit(64)
+"""
+
+FAKE_GROVE = """#!{py}
+import json, os, sys
+d = os.environ["FAKE_DIR"]
+def has(n): return os.path.exists(os.path.join(d, n))
+rec = {{"argv": sys.argv[1:], "herdr_env": os.environ.get("HERDR_ENV"), "stdin": sys.stdin.read(),
+       "armed_file_present": os.path.exists(os.environ["GROVE_AURORA_HOME"] + "/boot.json"),
+       "server_up": has("server_up")}}
+with open(os.path.join(d, "grove.log"), "a") as f: f.write(json.dumps(rec) + "\\n")
+if not rec["server_up"]:
+    print("herdr is not running", file=sys.stderr); sys.exit(1)
+p = os.path.join(d, "fail_count")
+if has("fail_count"):
+    n = int(open(p).read() or 0)
+    if n > 0:
+        open(p, "w").write(str(n - 1)); print("the agent is working: nothing was sent", file=sys.stderr); sys.exit(1)
+print("Sent the prompt to the claude in the workspace.")
+"""
+
+FAKE_SYSTEMCTL = """#!{py}
+import os, sys
+with open(os.path.join(os.environ["FAKE_DIR"], "systemctl.log"), "a") as f: f.write(" ".join(sys.argv[1:]) + "\\n")
+"""
+
+
+class Lab:
+    def __init__(self, root: Path):
+        self.root = root
+        self.dev = root / "dev"
+        self.fake = root / "fake"
+        self.bin = root / "bin"
+        self.state = root / "state"
+        self.config = root / "config"
+        self.wt = self.dev / "proj" / "GH-1-Thing"
+
+    def calls(self, name: str) -> list:
+        f = self.fake / name
+        if not f.exists():
+            return []
+        lines = f.read_text(encoding="utf-8").splitlines()
+        return [json.loads(x) for x in lines] if name == "grove.log" else lines
+
+    def touch(self, name: str, text: str = "") -> None:
+        (self.fake / name).write_text(text, encoding="utf-8")
+
+
+def _exe(path: Path, body: str) -> None:
+    path.write_text(body.format(py=sys.executable), encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+
+
+@pytest.fixture
+def lab(tmp_path, monkeypatch) -> Lab:
+    lab = Lab(tmp_path)
+    for d in (lab.fake, lab.bin, lab.state, lab.config):
+        d.mkdir()
+    lab.wt.mkdir(parents=True)
+    (lab.dev / "proj" / "main").mkdir()
+    subprocess.run(["git", "-C", str(lab.wt), "init", "-q", "-b", "GH-1-Thing"], check=True, capture_output=True)
+    _exe(lab.bin / "herdr", FAKE_HERDR)
+    _exe(lab.bin / "grove", FAKE_GROVE)
+    _exe(lab.bin / "systemctl", FAKE_SYSTEMCTL)
+    # PATH is the fakes and git alone (a symlink in a folder of its own): no /usr/bin, so a fake
+    # taken away is absent, never replaced by the real systemctl, herdr or grove.
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "git").symlink_to(shutil.which("git"))
+    monkeypatch.setenv("PATH", f"{lab.bin}{os.pathsep}{tools}")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(lab.config))
+    monkeypatch.setenv("GROVE_AURORA_HOME", str(lab.state))
+    monkeypatch.setenv("GROVE_AURORA_BOOT_ID", "boot-1")
+    monkeypatch.delenv("GROVE_AURORA_GROVE", raising=False)
+    monkeypatch.setenv("GROVE_DEV", str(lab.dev))
+    monkeypatch.setenv("FAKE_DIR", str(lab.fake))
+    monkeypatch.chdir(lab.wt)
+    # The fakes, never the real ones: a real systemctl, herdr or grove here would be a bug in the sandbox.
+    for name in ("systemctl", "herdr", "grove"):
+        assert Path(shutil.which(name)).parent == lab.bin
+    return lab
+
+
+class FakeClock:
+    """time for boot.py: sleeping advances the clock, so a timeout takes no real time."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, s: float) -> None:
+        self.now += s
+
+    strftime = staticmethod(time.strftime)
+
+
+@pytest.fixture
+def clock(monkeypatch) -> FakeClock:
+    from grove_aurora import boot
+
+    c = FakeClock()
+    monkeypatch.setattr(boot, "time", c)
+    return c
