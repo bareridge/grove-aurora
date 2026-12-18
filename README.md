@@ -12,6 +12,9 @@ An agent testing a kernel, driver or boot change arms a one-shot hook, then rebo
 grove boot arm [--prompt <text> | --prompt-file <path>] [--repo <repo> --folder <folder>] [--agent <kind>]
 grove boot status [--json]
 grove boot disarm
+grove boot ok
+grove boot history [--json]
+grove boot clear
 grove boot run [--timeout <seconds>] [--no-network-check]
 grove boot install [--method auto|systemd|autostart]
 grove boot uninstall
@@ -20,6 +23,15 @@ grove boot uninstall
 - **`arm`** records the worktree and its branch, the agent (`--agent`, else the one grove last started there), the prompt (a default says to check the state and continue) and the current boot ID, in `~/.grove/aurora/boot.json`. Without `--repo` and `--folder` it is the worktree you are in.
 - **`run`** is the hook's entry point. It does nothing unless armed and the boot ID has changed. Then it **disarms first**, waits for a network route and for herdr (starting herdr's headless server if it is down), and hands the prompt to `grove open <repo> <folder> --no-focus --prompt-file -`, which restores the workspace and starts the agent with the prompt, or types it into the agent already there once it is idle. It retries a busy agent until `--timeout` (default 600 s) and then gives up; what happened is in `grove boot status` and `~/.grove/aurora/boot.log`.
 - **`install`** adds the hook, at user level only: a systemd user unit (`~/.config/systemd/user/grove-aurora-boot.service`, enabled, not started) or, without systemd, a desktop autostart entry (`~/.config/autostart/grove-aurora-boot.desktop`). It runs `grove boot run` at login and does nothing while nothing is armed. The unit's `ExecStart` starts this plugin directly, so it is the unit's main process and systemd's stop signal reaches it: a stop still leaves a result in `grove boot status`. Run `grove boot install` again to move an older unit to this. `uninstall` removes it. `arm` never installs it; it only says when it is missing.
+
+### Hung boots and crash loops
+
+Each time the login hook runs it adds one entry (boot ID, time, kernel release, whether a test boot was armed for it) to `~/.grove/aurora/boots.json`, the last 50 boots. Read-only towards the system: it only records and refuses to arm.
+
+- **A good mark.** `grove boot ok` marks the current boot as having come up; so does `run` once the agent has been handed its prompt. A boot with no mark is one that did not demonstrably come up.
+- **Hung boot.** If the machine comes back on a new boot after an armed test boot and the login records (`last -x -F reboot`, read-only) show more than one boot since `arm`, the test boot never reached the hook: it hung or crashed and the machine came back another way. Each boot that never reached the hook (up to the loop limit) is recorded, so a kernel that loops without ever reaching the hook is caught on the first boot that comes back. The resume prompt says so first, and `grove boot status` shows a line. Where `last` cannot say (macOS, no `last`), nothing is claimed.
+- **Crash loop.** 3 test boots in a row that did not come up (or never reached the hook), the first to the last within 15 minutes; a boot that reached the hook with nothing armed came up, so it never counts and it breaks a run (`GROVE_AURORA_LOOP_BOOTS`, `GROVE_AURORA_LOOP_MINUTES` override), is a crash loop. The first time one is seen a `grove notify` goes out; `grove boot arm` refuses until a person runs `grove boot clear`.
+- `grove boot history [--json]` shows the record.
 
 ### Safety
 
@@ -59,6 +71,7 @@ uv run pytest            # -n 2 by default
 |---|---|
 | `grove_aurora/cli.py` | the plugin protocol: `grove-plugin info`, `status`, `action`, `run` |
 | `grove_aurora/boot.py` | `grove boot`: state, `arm`, `run`, `status`, `disarm` |
+| `grove_aurora/track.py` | the boot record: hung boots and crash loops |
 | `grove_aurora/hook.py` | the login hook: the systemd user unit and the autostart entry |
 | `tests/` | the suite; `conftest.py` has the fakes |
 | `.github/workflows/test.yml` | CI: the tests on Linux and macOS |
@@ -67,4 +80,4 @@ Pull requests go to `edge`; `main` is released from it.
 
 ## Planned
 
-Lab tooling on top of `grove boot`: a connectivity dead-man's switch, hung-boot and crash-loop tracking, a multi-boot plan-and-acknowledge runner, and watchdog preflight checks (bareridge/grove#70).
+Lab tooling on top of `grove boot`: a connectivity dead-man's switch, a multi-boot plan-and-acknowledge runner, and watchdog preflight checks (bareridge/grove#70).
