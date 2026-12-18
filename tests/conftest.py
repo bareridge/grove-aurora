@@ -64,6 +64,13 @@ if a[:2] == ["--user", "is-enabled"] and os.path.exists(os.path.join(d, "not_ena
 """
 
 
+FAKE_LAST = """#!{py}
+import os, sys
+p = os.path.join(os.environ["FAKE_DIR"], "last.txt")
+if os.path.exists(p): sys.stdout.write(open(p).read())
+"""
+
+
 class Lab:
     def __init__(self, root: Path):
         self.root = root
@@ -80,6 +87,13 @@ class Lab:
             return []
         lines = f.read_text(encoding="utf-8").splitlines()
         return [json.loads(x) for x in lines] if name == "grove.log" else lines
+
+    def reboots(self, *ago: float) -> None:
+        """What `last -x -F reboot` shows: one reboot line per boot, each this many seconds ago."""
+        now = time.time()
+        fmt = "%a %b %d %H:%M:%S %Y"
+        lines = [f"reboot   system boot  6.8.0-aurora {time.strftime(fmt, time.localtime(now - a))}   still running" for a in ago]
+        self.touch("last.txt", "\n".join(lines) + "\n\nwtmp begins\n")
 
     def touch(self, name: str, text: str = "") -> None:
         (self.fake / name).write_text(text, encoding="utf-8")
@@ -101,6 +115,7 @@ def lab(tmp_path, monkeypatch) -> Lab:
     _exe(lab.bin / "herdr", FAKE_HERDR)
     _exe(lab.bin / "grove", FAKE_GROVE)
     _exe(lab.bin / "systemctl", FAKE_SYSTEMCTL)
+    _exe(lab.bin / "last", FAKE_LAST)
     # PATH is the fakes and git alone (a symlink in a folder of its own): no /usr/bin, so a fake
     # taken away is absent, never replaced by the real systemctl, herdr or grove.
     tools = tmp_path / "tools"
@@ -127,13 +142,19 @@ class FakeClock:
     def __init__(self):
         self.now = 1000.0
 
+    strftime = staticmethod(time.strftime)
+
     def monotonic(self) -> float:
         return self.now
+
+    def time(self) -> float:
+        return self.now + 1_700_000_000  # wall time, moved only by sleep() and advance()
 
     def sleep(self, s: float) -> None:
         self.now += s
 
-    strftime = staticmethod(time.strftime)
+    advance = sleep
+
 
 
 @pytest.fixture

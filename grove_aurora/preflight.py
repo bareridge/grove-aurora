@@ -124,14 +124,11 @@ def check_space() -> dict:
 
 
 def check_crash_loop() -> list[dict]:
-    """Reads the record of hung-boot and crash-loop tracking (bareridge/grove-aurora#5), crashloop.json in the
-    state folder: {"looping": true, "detail": "..."}. Skipped (no check at all) while that record is not
-    there or not readable, so this works before #5 lands and for anyone who never uses it."""
-    rec = boot._read_json(boot.home() / "crashloop.json")
-    if rec is None or not isinstance(rec.get("looping"), bool):
-        return []
-    detail = rec["detail"] if isinstance(rec.get("detail"), str) and rec["detail"] else ("a crash loop is recorded" if rec["looping"] else "none recorded")
-    return [check("crash-loop", FAIL if rec["looping"] else PASS, detail)]
+    """The crash loop in the boot record (boots.json, see track.py): a fail, since `arm` refuses while one is recorded."""
+    loop = boot.load_record()["crash_loop"]
+    if loop:
+        return [check("crash-loop", FAIL, f"{loop['boots']} boots within {loop['minutes']} minutes, none came up (since {loop['detected_at']}): `grove boot clear` once a person has looked")]
+    return [check("crash-loop", PASS, "none recorded")]
 
 
 def extra_checks(worktree: Path | None) -> list[dict]:

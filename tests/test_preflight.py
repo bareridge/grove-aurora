@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from grove_aurora import boot, preflight
+from grove_aurora import boot, preflight, track
 
 SHOW = "RuntimeWatchdogUSec=30s\nRebootWatchdogUSec=10min\n"
 SHOW_USEC = "RuntimeWatchdogUSec=30000000\nRebootWatchdogUSec=600000000\n"
@@ -34,7 +34,6 @@ def test_all_pass(ok, capsys):
     assert boot.main(["preflight", "--json"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] and {c["status"] for c in out["checks"]} == {"pass"}
-    assert "crash-loop" not in {c["name"] for c in out["checks"]}  # no #5 record: skipped
 
 
 def test_text_output(ok, capsys):
@@ -94,12 +93,19 @@ def test_space(ok, monkeypatch, free, status):
     assert by_name()["home-space"]["status"] == status
 
 
-def test_crash_loop_record(ok):
-    (ok.state / "crashloop.json").write_text(json.dumps({"looping": True, "detail": "3 hung boots"}))
+def test_no_crash_loop_recorded_passes(ok):
+    assert by_name()["crash-loop"]["status"] == "pass"
+
+
+def test_recorded_crash_loop_fails(ok, capsys):
+    rec = track.empty()
+    rec["crash_loop"] = {"boots": 3, "minutes": 15, "detected_at": "2026-12-18 08:00:00", "boot_id": "b3"}
+    boot.save_record(rec)
     c = by_name()["crash-loop"]
-    assert (c["status"], c["detail"]) == ("fail", "3 hung boots")
-    (ok.state / "crashloop.json").write_text("not json")
-    assert "crash-loop" not in by_name()
+    assert c["status"] == "fail" and "3 boots within 15 minutes" in c["detail"]
+    assert boot.main(["preflight"]) == 1
+    boot.main(["clear"])
+    assert by_name()["crash-loop"]["status"] == "pass"
 
 
 def write_extra(lab, checks):
