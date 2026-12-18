@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 UNIT = "grove-aurora-boot.service"
@@ -37,6 +38,13 @@ def _grove() -> str:
     return os.path.abspath(exe)
 
 
+def _plugin_argv() -> list[str]:
+    """This plugin's own program, for the unit to run as its main process: `grove-aurora` on PATH,
+    else this interpreter running the package. Either takes the arguments grove would pass it."""
+    exe = shutil.which("grove-aurora")
+    return [os.path.abspath(exe)] if exe else [sys.executable, "-m", "grove_aurora"]
+
+
 def _systemd_quote(s: str) -> str:
     s = s.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
     return f'"{s}"' if any(c in s for c in " \t'\"") else s
@@ -51,7 +59,8 @@ def _desktop_quote(s: str) -> str:
     return f'"{esc}"' if any(c in s for c in " \t'\"`$\\<>~|&;*?#()") else esc
 
 
-def render_unit(grove: str, path_env: str) -> str:
+def render_unit(grove: str, path_env: str, plugin: list[str] | None = None) -> str:
+    plugin = plugin or _plugin_argv()
     return (
         "[Unit]\n"
         "Description=grove boot: resume an armed agent after a reboot\n\n"
@@ -62,7 +71,11 @@ def render_unit(grove: str, path_env: str) -> str:
         # whole cgroup when run exits, and the agent with it: only the main process is its to stop.
         "KillMode=process\n"
         f"Environment={_systemd_env('PATH=' + path_env)}\n"
-        f"ExecStart={_systemd_quote(grove)} boot run\n"
+        f"Environment={_systemd_env('GROVE_AURORA_GROVE=' + grove)}\n"
+        # The plugin itself is the main process, not grove with the plugin as its child: with
+        # KillMode=process systemd's stop signal (TimeoutStartSec, a logout) goes to the main
+        # process only, and grove does not pass it on, so `run` would never record a result.
+        f"ExecStart={' '.join(_systemd_quote(a) for a in plugin)} grove-plugin run boot run\n"
         "TimeoutStartSec=20min\n\n"
         "[Install]\n"
         "WantedBy=default.target\n"
@@ -98,7 +111,7 @@ def install(method: str = "auto") -> str:
             raise HookError("systemctl is not on PATH: try --method autostart.")
         path = unit_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(render_unit(grove, os.environ.get("PATH", "")), encoding="utf-8")
+        path.write_text(render_unit(grove, os.environ.get("PATH", ""), _plugin_argv()), encoding="utf-8")
         for step in (("daemon-reload",), ("enable", UNIT)):  # enable, not --now: nothing runs until the next login
             r = _systemctl(*step)
             if r.returncode:
