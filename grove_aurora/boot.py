@@ -279,6 +279,15 @@ def cmd_arm(args) -> int:
     if not path.is_dir():
         raise BootError(f"no worktree {path}.")
     prompt = read_prompt(args)
+    from grove_aurora import preflight  # imports this module: loaded here, not at the top
+
+    checks = preflight.run_checks(path, quick=not args.preflight)
+    bad = preflight.failed(checks)
+    if bad and args.preflight:
+        print(preflight.render(checks), file=sys.stderr)
+        raise BootError(f"preflight failed ({len(bad)}): not armed. Fix it, or arm without --preflight.")
+    if bad:
+        print(f"Preflight would fail ({', '.join(c['name'] for c in bad)}): see `grove boot preflight`.", file=sys.stderr)
     agent = args.agent or recorded_agent(path)
     state = {
         "repo": repo,
@@ -300,6 +309,12 @@ def cmd_arm(args) -> int:
     if not h["installed"]:
         print("Nothing will run after the reboot yet: the hook is not installed (grove boot install).", file=sys.stderr)
     return 0
+
+
+def cmd_preflight(args) -> int:
+    from grove_aurora import preflight
+
+    return preflight.cmd_preflight(args)
 
 
 # --- status / disarm -----------------------------------------------------------------------
@@ -569,7 +584,13 @@ def parser() -> argparse.ArgumentParser:
     a.add_argument("--repo", metavar="<repo>", help="the repo (with --folder); default: the worktree you are in")
     a.add_argument("--folder", metavar="<folder>", help="the worktree's folder (with --repo)")
     a.add_argument("--agent", metavar="<agent>", help="the agent kind; default: the one grove last started there")
+    a.add_argument("--preflight", action="store_true", help="run the preflight checks first and refuse to arm on a fail")
     a.set_defaults(fn=cmd_arm)
+    pf = sub.add_parser("preflight", help="read-only checks that what should bring the machine back is in place")
+    pf.add_argument("--json", action="store_true")
+    pf.add_argument("--repo", metavar="<repo>", help="the repo (with --folder) whose extra checks run; default: the worktree you are in")
+    pf.add_argument("--folder", metavar="<folder>", help="the worktree's folder (with --repo)")
+    pf.set_defaults(fn=cmd_preflight)
     s = sub.add_parser("status", help="what is armed, the last run, and whether the hook is installed")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_status)

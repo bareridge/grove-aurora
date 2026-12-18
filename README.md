@@ -9,7 +9,8 @@ It builds on grove's plugin support (grove's README, *Plugins*), `grove approve`
 An agent testing a kernel, driver or boot change arms a one-shot hook, then reboots the machine itself. When the machine is back, herdr is started, the worktree's workspace is restored and its agent gets a resume prompt.
 
 ```
-grove boot arm [--prompt <text> | --prompt-file <path>] [--repo <repo> --folder <folder>] [--agent <kind>]
+grove boot arm [--preflight] [--prompt <text> | --prompt-file <path>] [--repo <repo> --folder <folder>] [--agent <kind>]
+grove boot preflight [--json] [--repo <repo> --folder <folder>]
 grove boot status [--json]
 grove boot disarm
 grove boot ok
@@ -24,6 +25,10 @@ grove boot uninstall
 - **`run`** is the hook's entry point. It does nothing unless armed and the boot ID has changed. Then it **disarms first**, waits for a network route and for herdr (starting herdr's headless server if it is down), and hands the prompt to `grove open <repo> <folder> --no-focus --prompt-file -`, which restores the workspace and starts the agent with the prompt, or types it into the agent already there once it is idle. It retries a busy agent until `--timeout` (default 600 s) and then gives up; what happened is in `grove boot status` and `~/.grove/aurora/boot.log`.
 - **`install`** adds the hook, at user level only: a systemd user unit (`~/.config/systemd/user/grove-aurora-boot.service`, enabled, not started) or, without systemd, a desktop autostart entry (`~/.config/autostart/grove-aurora-boot.desktop`). It runs `grove boot run` at login and does nothing while nothing is armed. The unit's `ExecStart` starts this plugin directly, so it is the unit's main process and systemd's stop signal reaches it: a stop still leaves a result in `grove boot status`. Run `grove boot install` again to move an older unit to this. `uninstall` removes it. `arm` never installs it; it only says when it is missing.
 
+- **`preflight`** is a read-only check, before a test boot, that what should bring the machine back is in place. Each check is pass, warn or fail; the exit status is non-zero on a fail; `--json` gives `{"ok", "checks"}`. It checks: the login hook is installed and, for systemd, enabled; the boot ID is readable; on Linux, a hardware watchdog exists (`/sys/class/watchdog/*`) and systemd's runtime and reboot watchdogs are on (`systemctl show`, a warn when off), both shown as `n/a` on macOS, which has neither; a network route; herdr (warn when not running, fail when missing); free space in the home folder (warn under 1 GiB, fail under 100 MiB); no crash loop recorded (a fail when the boot record in `boots.json` holds one, until `grove boot clear`); and the extra checks of the repo being tested.
+  - **Extra checks** are listed in `.grove-aurora-preflight.json` at the root of the worktree: `{"checks": [{"name": "...", "command": ["prog", "arg"]}]}`. Each command runs in the worktree (30 s limit): exit 0 passes, 2 warns, anything else fails, its last output line is the detail. Device-specific checks belong in the repo under test, not in this plugin. They run only for `preflight` and `arm --preflight`.
+  - **`arm --preflight`** runs it first and refuses to arm on a fail. Without the option, `arm` only prints a one-line hint when preflight would fail (without the herdr check or the extra checks, which would start processes).
+
 ### Hung boots and crash loops
 
 Each time the login hook runs it adds one entry (boot ID, time, kernel release, whether a test boot was armed for it) to `~/.grove/aurora/boots.json`, the last 50 boots. Read-only towards the system: it only records and refuses to arm.
@@ -36,6 +41,7 @@ Each time the login hook runs it adds one entry (boot ID, time, kernel release, 
 ### Safety
 
 - **One-shot and fail-closed.** `run` takes the armed state (an atomic rename) before it does anything else, so a failure, a crash or a second hook racing the first can never cause a second firing or a reboot loop. Run again in the same boot, it does nothing and stays armed.
+- **Preflight only reads**: no write to `/sys`, no `sudo`, no change to systemd, and no watchdog device is opened (opening one arms it on many drivers).
 - **Unprivileged.** It never uses `sudo`, never reboots, never touches `/boot`, the bootloader or system units.
 - **Nothing happens unless armed**, and nothing is installed without `grove boot install`.
 - If the boot ID cannot be read (`/proc/sys/kernel/random/boot_id` on Linux, `kern.boottime` on macOS), `arm` refuses and `run` does nothing.
@@ -71,6 +77,7 @@ uv run pytest            # -n 2 by default
 |---|---|
 | `grove_aurora/cli.py` | the plugin protocol: `grove-plugin info`, `status`, `action`, `run` |
 | `grove_aurora/boot.py` | `grove boot`: state, `arm`, `run`, `status`, `disarm` |
+| `grove_aurora/preflight.py` | `grove boot preflight`: the read-only checks |
 | `grove_aurora/track.py` | the boot record: hung boots and crash loops |
 | `grove_aurora/hook.py` | the login hook: the systemd user unit and the autostart entry |
 | `tests/` | the suite; `conftest.py` has the fakes |
@@ -80,4 +87,4 @@ Pull requests go to `edge`; `main` is released from it.
 
 ## Planned
 
-Lab tooling on top of `grove boot`: a connectivity dead-man's switch, a multi-boot plan-and-acknowledge runner, and watchdog preflight checks (bareridge/grove#70).
+Lab tooling on top of `grove boot`: a connectivity dead-man's switch and a multi-boot plan-and-acknowledge runner.
