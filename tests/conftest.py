@@ -42,6 +42,8 @@ rec = {{"argv": sys.argv[1:], "herdr_env": os.environ.get("HERDR_ENV"), "stdin":
 with open(os.path.join(d, "grove.log"), "a") as f: f.write(json.dumps(rec) + "\\n")
 if not rec["server_up"]:
     print("herdr is not running", file=sys.stderr); sys.exit(1)
+if has("fail_msg"):
+    print(open(os.path.join(d, "fail_msg")).read(), file=sys.stderr); sys.exit(1)
 p = os.path.join(d, "fail_count")
 if has("fail_count"):
     n = int(open(p).read() or 0)

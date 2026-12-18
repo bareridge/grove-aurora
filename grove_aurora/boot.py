@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -313,10 +314,18 @@ def finish(state: dict, result: str, detail: str = "") -> None:
     log(f"{result}: {state['repo']}/{state['folder']}" + (f": {detail}" if detail else ""))
 
 
+# grove open's refusals that say, or by their place in its code mean, that nothing was typed: a busy
+# agent, a workspace whose agent is not seen yet, herdr not answering. Only these are worth another try;
+# anything else (an unknown repo or folder, a bad agent) will not change, and an exit that is not one
+# of these may come after the prompt went in, where a second try would type it twice.
+NOT_SENT = re.compile(r"nothing was sent|could not say what runs|No agent in ", re.I)
+
+
 def deliver(state: dict, deadline: float) -> tuple[bool, str]:
     """grove open <repo> <folder> --prompt-file -: restores the worktree's workspace (starting its agent with
     the prompt as its first message) or types the prompt into the idle agent already there. grove open
-    works from inside herdr only, which a login hook is not: HERDR_ENV=1 says herdr is up, as it now is."""
+    works from inside herdr only, which a login hook is not: HERDR_ENV=1 says herdr is up, as it now is.
+    Retried only while the prompt was certainly not sent."""
     cmd = [grove_cmd(), "open", state["repo"], state["folder"], "--no-focus", "--prompt-file", "-"]
     if state.get("agent"):
         cmd += ["--agent", state["agent"]]
@@ -329,22 +338,41 @@ def deliver(state: dict, deadline: float) -> tuple[bool, str]:
         wait = int(min(left, 300))
         try:
             r = subprocess.run([*cmd, "--wait", str(wait)], input=state["prompt"], capture_output=True, text=True, env=env, timeout=wait + 60)
-            if r.returncode == 0:
-                return True, (r.stdout.strip().splitlines() or [""])[-1]
-            why = (r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[-1]
-        except (OSError, subprocess.TimeoutExpired) as e:
-            why = str(e)
+        except subprocess.TimeoutExpired:
+            return False, "grove open did not finish; the prompt may have been sent, so it is not tried again"
+        except OSError as e:
+            return False, f"grove open could not run: {e}"
+        if r.returncode == 0:
+            return True, (r.stdout.strip().splitlines() or [""])[-1]
+        err = r.stderr.strip()
+        why = (err.splitlines() or [f"exit {r.returncode}"])[-1]
+        if not NOT_SENT.search(err):
+            return False, why
         time.sleep(min(POLL, max(0.0, deadline - time.monotonic())))
 
 
+def _terminated(signum, frame):
+    raise SystemExit(128 + signum)
+
+
 def cmd_run(args) -> int:
+    # A stop (systemd's TimeoutStartSec, a logout) must still leave a result in boot.fired.json.
+    previous = {n: signal.signal(n, _terminated) for n in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        return _run(args)
+    finally:
+        for n, h in previous.items():
+            signal.signal(n, h)
+
+
+def _run(args) -> int:
     state = consume()
     if state is None:
         return 0
     state["fired_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    log(f"rebooted: resuming {state['repo']}/{state['folder']} (disarmed first)")
-    deadline = time.monotonic() + args.timeout
     try:
+        log(f"rebooted: resuming {state['repo']}/{state['folder']} (disarmed first)")
+        deadline = time.monotonic() + args.timeout
         if not args.no_network_check:
             while not network_up():
                 if time.monotonic() >= deadline:
@@ -361,6 +389,9 @@ def cmd_run(args) -> int:
                 started = True
             time.sleep(POLL)
         sent, detail = deliver(state, deadline)
+    except SystemExit as e:
+        finish(state, "failed", f"stopped (signal {e.code - 128}) before it finished" if isinstance(e.code, int) and e.code > 128 else "stopped before it finished")
+        raise
     except BaseException as e:  # disarmed already: record why, never retry
         finish(state, "failed", f"{type(e).__name__}: {e}")
         raise

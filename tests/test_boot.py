@@ -245,3 +245,49 @@ def test_status_and_disarm(lab, capsys, monkeypatch):
     assert boot.main(["disarm"]) == 0 and not (lab.state / "boot.json").exists()
     boot.main(["disarm"])
     assert "Not armed" in capsys.readouterr().out
+
+
+# --- delivery: only retried while the prompt was certainly not sent -------------------------
+
+def test_an_error_that_will_not_change_fails_at_once(lab, clock, monkeypatch):
+    lab.touch("server_up")
+    lab.touch("fail_msg", "grove: No worktree 'Nope' in proj.")
+    arm()
+    reboot(monkeypatch)
+    assert boot.main(RUN) == 1
+    assert len(lab.calls("grove.log")) == 1  # not retried for the whole timeout
+    assert "No worktree" in json.loads((lab.state / "boot.fired.json").read_text())["detail"]
+
+
+def test_a_grove_open_that_may_have_sent_is_not_retried(lab, clock, monkeypatch):
+    import subprocess
+
+    lab.touch("server_up")
+    calls = []
+    real = subprocess.run
+
+    def hang(*a, **k):
+        calls.append(a)
+        raise subprocess.TimeoutExpired(a[0], 1)
+
+    arm()
+    reboot(monkeypatch)
+    monkeypatch.setattr(boot.subprocess, "run", lambda *a, **k: hang(*a, **k) if a[0][0].endswith("grove") else real(*a, **k))
+    assert boot.main(RUN) == 1
+    assert len(calls) == 1
+    assert "may have been sent" in json.loads((lab.state / "boot.fired.json").read_text())["detail"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="signals")
+def test_a_sigterm_leaves_a_result(lab, clock, monkeypatch):
+    import signal
+
+    arm()
+    reboot(monkeypatch)
+    monkeypatch.setattr(boot, "herdr_up", lambda: os.kill(os.getpid(), signal.SIGTERM))
+    with pytest.raises(SystemExit) as e:
+        boot.main(RUN)
+    assert e.value.code == 128 + signal.SIGTERM
+    last = json.loads((lab.state / "boot.fired.json").read_text())
+    assert last["result"] == "failed" and "stopped (signal 15)" in last["detail"]
+    assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL  # the handler is put back

@@ -57,6 +57,10 @@ def render_unit(grove: str, path_env: str) -> str:
         "Description=grove boot: resume an armed agent after a reboot\n\n"
         "[Service]\n"
         "Type=oneshot\n"
+        # The herdr server this starts, and the workspace grove open restores in it, are meant to
+        # outlive `grove boot run`. With the default KillMode=control-group systemd would kill the
+        # whole cgroup when run exits, and the agent with it: only the main process is its to stop.
+        "KillMode=process\n"
         f"Environment={_systemd_env('PATH=' + path_env)}\n"
         f"ExecStart={_systemd_quote(grove)} boot run\n"
         "TimeoutStartSec=20min\n\n"

@@ -71,3 +71,12 @@ def test_paths_with_spaces_and_specials_are_quoted():
 
 def test_the_sandbox_never_reaches_a_real_systemctl(lab):
     assert Path(shutil.which("systemctl")).parent == lab.bin
+
+
+def test_the_unit_leaves_herdr_and_the_agent_running_when_it_exits(lab):
+    """KillMode=control-group (the default) would kill herdr and the restored workspace the moment
+    `grove boot run` exits; only the main process is the unit's to stop."""
+    boot.main(["install", "--method", "systemd"])
+    service = (lab.config / "systemd" / "user" / "grove-aurora-boot.service").read_text(encoding="utf-8")
+    assert "[Service]\nType=oneshot\n" in service
+    assert "\nKillMode=process\n" in service and "KillMode=control-group" not in service
