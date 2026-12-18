@@ -1,0 +1,37 @@
+# The test suite (tests/): fake boot ID, fake herdr, fake grove and fake systemctl, so nothing
+# reboots a machine or installs a real unit. Doc-only changes skip it.
+name: tests
+
+on:
+  pull_request:
+    paths: ["**", "!**.md", "!greptile.json"]
+  push:
+    branches: [main, edge]
+    paths: ["**", "!**.md", "!greptile.json"]
+
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    strategy:
+      fail-fast: false  # see whether the other OS agrees
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      # The tests commit nothing, but git wants an identity for any it makes.
+      - run: |
+          git config --global user.name "grove-aurora CI"
+          git config --global user.email "ci@example.invalid"
+      - name: tests
+        run: uv run pytest -o faulthandler_timeout=240

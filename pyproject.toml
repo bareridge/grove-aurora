@@ -1,0 +1,25 @@
+[project]
+name = "grove-aurora"
+version = "0.1.0"
+description = "A grove plugin for Aurora Silicon lab work: grove boot resumes an agent after a reboot."
+readme = "README.md"
+requires-python = ">=3.9"
+# The standard library only: a plugin is a program beside grove, installed on PATH.
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-xdist>=3.8.0"]
+
+[project.scripts]
+grove-aurora = "grove_aurora.cli:main"
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["grove_aurora"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-n 2"
