@@ -16,6 +16,7 @@ def ok(lab, tmp_path, monkeypatch):
     """Everything in place: hook installed, a watchdog, systemd's watchdogs on, network, herdr, space."""
     sysroot = tmp_path / "sys"
     (sysroot / "class" / "watchdog" / "watchdog0").mkdir(parents=True)
+    monkeypatch.setattr(preflight.sys, "platform", "linux")  # the Linux checks, whatever runs the suite
     monkeypatch.setenv("GROVE_AURORA_SYS", str(sysroot))
     assert boot.main(["install"]) == 0
     lab.touch("systemctl_show", SHOW_USEC)
