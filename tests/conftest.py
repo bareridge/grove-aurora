@@ -54,7 +54,13 @@ print("Sent the prompt to the claude in the workspace.")
 
 FAKE_SYSTEMCTL = """#!{py}
 import os, sys
-with open(os.path.join(os.environ["FAKE_DIR"], "systemctl.log"), "a") as f: f.write(" ".join(sys.argv[1:]) + "\\n")
+d = os.environ["FAKE_DIR"]
+with open(os.path.join(d, "systemctl.log"), "a") as f: f.write(" ".join(sys.argv[1:]) + "\\n")
+a = sys.argv[1:]
+if a[:1] == ["show"] and os.path.exists(os.path.join(d, "systemctl_show")):
+    print(open(os.path.join(d, "systemctl_show")).read(), end="")
+if a[:2] == ["--user", "is-enabled"] and os.path.exists(os.path.join(d, "not_enabled")):
+    print("disabled"); sys.exit(1)
 """
 
 
