@@ -9,11 +9,12 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from grove_aurora import boot, hook
 
-PASS, WARN, FAIL = "pass", "warn", "fail"
+PASS, WARN, FAIL, SKIP = "pass", "warn", "fail", "n/a"
 # The repo being tested lists its own checks here, so device-specific ones never live in this plugin.
 EXTRA_FILE = ".grove-aurora-preflight.json"
 EXTRA_TIMEOUT = 30
@@ -57,7 +58,14 @@ def check_hook() -> dict:
     return check("hook", PASS, f"{h['method']} ({h['path']})")
 
 
+def linux() -> bool:
+    """The watchdog checks are about /sys/class/watchdog and systemd, which only Linux has."""
+    return sys.platform.startswith("linux")
+
+
 def check_watchdog_device() -> dict:
+    if not linux():
+        return check("watchdog-device", SKIP, f"not applicable on {sys.platform} (no /sys/class/watchdog)")
     devs = sorted(p.name for p in (sys_root() / "class" / "watchdog").glob("watchdog*"))
     if not devs:
         return check("watchdog-device", FAIL, "no hardware watchdog (nothing under /sys/class/watchdog)")
@@ -73,6 +81,8 @@ def _usec(value: str) -> int | None:
 
 
 def check_systemd_watchdog() -> list[dict]:
+    if not linux():
+        return [check("systemd-watchdog", SKIP, f"not applicable on {sys.platform} (no systemd)")]
     r = _systemctl("show", "-p", "RuntimeWatchdogUSec", "-p", "RebootWatchdogUSec")
     if r is None or r.returncode != 0:
         return [check("systemd-watchdog", WARN, "systemctl show did not answer, so systemd's watchdog settings are unknown")]
@@ -198,10 +208,12 @@ def resolve_worktree(repo: str | None, folder: str | None) -> Path | None:
 
 
 def render(checks: list[dict]) -> str:
-    mark = {PASS: "pass", WARN: "WARN", FAIL: "FAIL"}
+    mark = {PASS: "pass", WARN: "WARN", FAIL: "FAIL", SKIP: "n/a"}
     lines = [f"{mark[c['status']]:4}  {c['name']}: {c['detail']}" for c in checks]
     bad, warn = len(failed(checks)), sum(c["status"] == WARN for c in checks)
-    lines.append(f"{len(checks)} checks: {bad} failed, {warn} warned." if bad or warn else f"{len(checks)} checks: all pass.")
+    na = sum(c["status"] == SKIP for c in checks)
+    tail = f" ({na} not applicable here)" if na else ""
+    lines.append((f"{len(checks)} checks: {bad} failed, {warn} warned." if bad or warn else f"{len(checks)} checks: all pass.") + tail)
     return "\n".join(lines)
 
 

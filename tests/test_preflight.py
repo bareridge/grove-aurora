@@ -150,3 +150,18 @@ def test_arm_preflight_arms_when_green(ok):
 def test_arm_without_preflight_unchanged_when_green(ok, capsys):
     assert boot.main(["arm"]) == 0
     assert "Preflight" not in capsys.readouterr().err
+
+
+def test_macos_skips_the_linux_only_checks(ok, monkeypatch, capsys):
+    monkeypatch.setattr(preflight.sys, "platform", "darwin")
+    # Nothing of Linux there: no /sys tree, no systemd watchdog answers.
+    (ok.sysroot / "class" / "watchdog" / "watchdog0").rmdir()
+    ok.touch("systemctl_show", "")
+    before = len(ok.calls("systemctl.log"))
+    c = by_name()
+    assert c["watchdog-device"]["status"] == c["systemd-watchdog"]["status"] == "n/a"
+    assert "systemd-runtime-watchdog" not in c
+    assert not any(x.startswith("show") for x in ok.calls("systemctl.log")[before:])
+    assert boot.main(["preflight"]) == 0
+    out = capsys.readouterr().out
+    assert "n/a" in out and "not applicable here" in out
