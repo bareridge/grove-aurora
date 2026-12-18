@@ -17,7 +17,7 @@ import sys
 import time
 from pathlib import Path
 
-from grove_aurora import hook
+from grove_aurora import hook, track
 
 DEFAULT_PROMPT = (
     "The machine rebooted and this session was restored. Check what state the system is in now, "
@@ -45,6 +45,10 @@ def armed_file() -> Path:
 
 def fired_file() -> Path:
     return home() / "boot.fired.json"
+
+
+def record_file() -> Path:
+    return home() / "boots.json"
 
 
 def log_file() -> Path:
@@ -134,6 +138,81 @@ def log(message: str) -> None:
         pass
 
 
+# --- the boot record -----------------------------------------------------------------------
+
+def load_record() -> dict:
+    return track.load(_read_json, record_file())
+
+
+def save_record(rec: dict) -> None:
+    rec["boots"] = rec["boots"][-track.MAX_BOOTS:]
+    _write_json(record_file(), rec)
+
+
+def notify(title: str, body: str) -> None:
+    """grove notify to the owner's phone; it never blocks and a failure is only logged."""
+    try:
+        subprocess.Popen([grove_cmd(), "notify", title, body], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        log(f"could not send a notification: {e}")
+
+
+def track_boot() -> dict:
+    """Record this boot, once (the hook may run more than once a boot). Returns what it found:
+    {"hung": bool, "loop": dict|None, "new_loop": bool}."""
+    bid = boot_id()
+    rec = load_record()
+    found = {"hung": False, "loop": rec["crash_loop"], "new_loop": False}
+    if any(b.get("boot_id") == bid for b in rec["boots"]):
+        entry = next(b for b in rec["boots"] if b.get("boot_id") == bid)
+        found["hung"] = bool(entry.get("hung_before"))
+        return found
+    armed = load_armed()
+    now = time.time()
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    hung = track.hung_test_boot(armed, bid)
+    if hung:
+        # The boot that never reached the hook has no entry of its own: leave a stand-in, so it counts towards a loop.
+        rec["boots"].append({"boot_id": "", "time": stamp, "ts": now, "kernel": "", "armed": True, "ok": False, "hung": True})
+        log(f"hung boot: {armed['repo']}/{armed['folder']} was armed, but its test boot never reached the hook; the machine came back another way.")
+    rec["boots"].append({"boot_id": bid, "time": stamp, "ts": now, "kernel": track.kernel(),
+                         "armed": bool(armed and armed["boot_id"] != bid), "ok": False, "hung_before": hung})
+    found["hung"] = hung
+    if rec["crash_loop"] is None:
+        loop = track.find_loop(rec)
+        if loop:
+            rec["crash_loop"] = found["loop"] = loop
+            found["new_loop"] = True
+    save_record(rec)
+    if found["new_loop"]:
+        log(f"crash loop: {loop['boots']} boots within {loop['minutes']} minutes with no good mark; `grove boot arm` refuses until `grove boot clear`.")
+        notify("Boot crash loop", f"{loop['boots']} boots within {loop['minutes']} minutes and none came up. grove boot arm is refused until grove boot clear.")
+    return found
+
+
+def mark_ok() -> bool:
+    """Mark this boot as having come up. False when the boot ID cannot be told."""
+    bid = boot_id()
+    rec = load_record()
+    entry = next((b for b in rec["boots"] if b.get("boot_id") == bid), None)
+    if entry is None:
+        entry = {"boot_id": bid, "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "ts": time.time(),
+                 "kernel": track.kernel(), "armed": False, "ok": False}
+        rec["boots"].append(entry)
+    entry["ok"] = True
+    entry["ok_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    save_record(rec)
+    return True
+
+
+HUNG_NOTE = (
+    "NOTE: the test boot you armed never came up. It hung or crashed before the login hook ran, and the "
+    "machine came back another way (a dead-man or a person). Do not assume your test boot ran: check what "
+    "this boot is (uname -r, the boot log) before you continue."
+)
+
+
 # --- arm -----------------------------------------------------------------------------------
 
 def _git(path: Path, *args: str) -> str:
@@ -185,6 +264,10 @@ def read_prompt(args) -> str:
 
 
 def cmd_arm(args) -> int:
+    loop = load_record()["crash_loop"]
+    if loop:
+        raise BootError(f"a crash loop is recorded ({loop['boots']} boots within {loop['minutes']} minutes, none came up, "
+                        f"detected {loop['detected_at']}): not arming. See `grove boot history`; a person clears it with `grove boot clear`.")
     if (args.repo is None) != (args.folder is None):
         raise BootError("give --repo and --folder together, or neither (the worktree you are in).")
     repo, folder = (args.repo, args.folder) if args.repo else current_worktree()
@@ -225,7 +308,10 @@ def status_data() -> dict:
         now = boot_id()
     except BootError:
         now = ""
-    out: dict = {"armed": bool(armed), "boot_id": now, "hook": hook.status(), "last": _read_json(fired_file())}
+    rec = load_record()
+    here = next((b for b in rec["boots"] if b.get("boot_id") == now), None)
+    out: dict = {"armed": bool(armed), "boot_id": now, "hook": hook.status(), "last": _read_json(fired_file()),
+                 "hung_boot": bool(here and here.get("hung_before")), "crash_loop": rec["crash_loop"]}
     if armed:
         out.update({k: armed.get(k, "") for k in ("repo", "folder", "branch", "agent", "armed_at")})
         out["prompt"] = armed["prompt"]
@@ -249,8 +335,49 @@ def cmd_status(args) -> int:
     if last:
         print(f"last run: {last.get('result', '?')} for {last.get('repo')}/{last.get('folder')} at {last.get('finished_at') or last.get('fired_at')}"
               + (f": {last['detail']}" if last.get("detail") else ""))
+    if d["hung_boot"]:
+        print("hung boot: the armed test boot never came up; the machine came back another way")
+    if d["crash_loop"]:
+        c = d["crash_loop"]
+        print(f"crash loop: {c['boots']} boots within {c['minutes']} minutes, none came up (since {c['detected_at']}); arm is refused until `grove boot clear`")
     h = d["hook"]
     print("hook: " + (f"{h['method']} ({h['path']})" if h["installed"] else "not installed (grove boot install)"))
+    return 0
+
+
+def cmd_history(args) -> int:
+    rec = load_record()
+    if args.json:
+        print(json.dumps({"boots": rec["boots"], "crash_loop": rec["crash_loop"]}))
+        return 0
+    if not rec["boots"]:
+        print("no boots recorded yet")
+    for b in rec["boots"]:
+        if b.get("hung"):
+            print(f"{b.get('time')}  (a boot that never reached the hook: hung or crashed)")
+            continue
+        flags = ["armed" if b.get("armed") else "", "ok" if b.get("ok") else "no good mark"]
+        print(f"{b.get('time')}  {b.get('boot_id')}  kernel {b.get('kernel') or '?'}  " + ", ".join(f for f in flags if f))
+    if rec["crash_loop"]:
+        print("crash loop recorded: `grove boot clear` once a person has looked")
+    return 0
+
+
+def cmd_ok(args) -> int:
+    mark_ok()
+    print("Marked this boot as up.")
+    return 0
+
+
+def cmd_clear(args) -> int:
+    rec = load_record()
+    if not rec["crash_loop"]:
+        print("No crash loop recorded.")
+        return 0
+    rec["crash_loop"] = None
+    rec["cleared_ts"] = time.time()  # boots before now no longer count towards a new one
+    save_record(rec)
+    print("Cleared: `grove boot arm` works again.")
     return 0
 
 
@@ -366,9 +493,22 @@ def cmd_run(args) -> int:
 
 
 def _run(args) -> int:
+    try:
+        found = track_boot()
+    except BootError as e:
+        log(f"not recorded: {e}")
+        found = {"hung": False, "loop": None}
+    except OSError as e:  # the record must never stop a resume
+        log(f"could not write the boot record: {e}")
+        found = {"hung": False, "loop": None}
     state = consume()
     if state is None:
         return 0
+    if found["hung"]:
+        state["prompt"] = HUNG_NOTE + "\n\n" + state["prompt"]
+    if found["loop"]:
+        state["prompt"] = (f"NOTE: a boot crash loop is recorded ({found['loop']['boots']} boots within {found['loop']['minutes']} minutes, none came up). "
+                           "Another arm is refused until a person clears it.\n\n" + state["prompt"])
     state["fired_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     try:
         log(f"rebooted: resuming {state['repo']}/{state['folder']} (disarmed first)")
@@ -396,6 +536,11 @@ def _run(args) -> int:
         finish(state, "failed", f"{type(e).__name__}: {e}")
         raise
     finish(state, "delivered" if sent else "failed", detail)
+    if sent:
+        try:
+            mark_ok()  # the agent has its prompt: this boot came up
+        except (BootError, OSError) as e:
+            log(f"could not mark this boot: {e}")
     return 0 if sent else 1
 
 
@@ -426,6 +571,13 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("status", help="what is armed, the last run, and whether the hook is installed")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_status)
+    h = sub.add_parser("history", help="the boot record: each boot the hook saw, and whether it came up")
+    h.add_argument("--json", action="store_true")
+    h.set_defaults(fn=cmd_history)
+    o = sub.add_parser("ok", help="mark this boot as having come up")
+    o.set_defaults(fn=cmd_ok)
+    c = sub.add_parser("clear", help="clear a recorded crash loop, so arm works again (a person's call)")
+    c.set_defaults(fn=cmd_clear)
     d = sub.add_parser("disarm", help="forget the armed resume")
     d.set_defaults(fn=cmd_disarm)
     r = sub.add_parser("run", help="the hook's entry point: does nothing unless armed and the machine has rebooted")
