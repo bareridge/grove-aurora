@@ -83,22 +83,31 @@ def parse_stamp(text: str) -> float:
         return 0.0
 
 
-def hung_test_boot(armed: dict | None, current_boot: str) -> bool:
-    """The armed test boot never reached the hook: the machine is on a new boot, and the login
-    records show more than one boot since `arm`, so the one it was armed for hung or crashed
-    and the machine came back another way (a dead-man, a person)."""
+def missed_test_boots(armed: dict | None, current_boot: str) -> int:
+    """How many boots never reached the hook since `arm`, not counting this one: the machine is on a
+    new boot, and the login records show more than one boot since `arm`, so the test boot (and any
+    the machine went on to try) hung or crashed and it came back another way (a dead-man, a person).
+    0 when nothing is armed or the records cannot say. Capped at the loop limit, which is all a loop needs."""
     if not armed or armed["boot_id"] == current_boot:
-        return False
+        return 0
     since = parse_stamp(armed.get("armed_at", ""))
-    return since > 0 and boots_since(since) >= 2
+    if since <= 0:
+        return 0
+    return min(max(boots_since(since) - 1, 0), loop_limits()[0])
+
+
+def failed(boot: dict) -> bool:
+    """A boot that counts towards a crash loop: a test boot that did not come up, or one that never
+    reached the hook. A boot that reached the hook with nothing armed came up."""
+    return bool(boot.get("hung") or (boot.get("armed") and not boot.get("ok")))
 
 
 def find_loop(rec: dict) -> dict | None:
-    """The crash loop in the record, if the last N boots since the last clear all lack a good
-    mark and the first to the last is within M minutes."""
+    """The crash loop in the record, if the last N boots since the last clear all failed (see failed())
+    and the first to the last is within M minutes."""
     n, minutes = loop_limits()
     recent = [b for b in rec["boots"] if b.get("ts", 0) > rec["cleared_ts"]][-n:]
-    if len(recent) < n or any(b.get("ok") for b in recent):
+    if len(recent) < n or not all(failed(b) for b in recent):
         return None
     if recent[-1]["ts"] - recent[0]["ts"] > minutes * 60:
         return None

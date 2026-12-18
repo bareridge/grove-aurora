@@ -171,11 +171,13 @@ def track_boot() -> dict:
     armed = load_armed()
     now = time.time()
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    hung = track.hung_test_boot(armed, bid)
+    missed = track.missed_test_boots(armed, bid)
+    hung = missed > 0
     if hung:
-        # The boot that never reached the hook has no entry of its own: leave a stand-in, so it counts towards a loop.
-        rec["boots"].append({"boot_id": "", "time": stamp, "ts": now, "kernel": "", "armed": True, "ok": False, "hung": True})
-        log(f"hung boot: {armed['repo']}/{armed['folder']} was armed, but its test boot never reached the hook; the machine came back another way.")
+        # Boots that never reached the hook have no entry of their own: leave a stand-in for each, so they count towards a loop.
+        for _ in range(missed):
+            rec["boots"].append({"boot_id": "", "time": stamp, "ts": now, "kernel": "", "armed": True, "ok": False, "hung": True})
+        log(f"hung boot: {armed['repo']}/{armed['folder']} was armed, but its test boot never reached the hook ({missed} boot(s) did not); the machine came back another way.")
     rec["boots"].append({"boot_id": bid, "time": stamp, "ts": now, "kernel": track.kernel(),
                          "armed": bool(armed and armed["boot_id"] != bid), "ok": False, "hung_before": hung})
     found["hung"] = hung

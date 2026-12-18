@@ -91,6 +91,7 @@ def test_no_login_records_means_no_claim_of_a_hung_boot(lab, clock, monkeypatch)
 def loop(lab, clock, monkeypatch, n=3, gap=60):
     lab.touch("fail_msg", "bad")
     for i in range(n):
+        boot.main(["arm", "--prompt", "x"])  # a test boot each time, and it never comes up
         reboot(monkeypatch, f"c{i}")
         boot.main(RUN)
         clock.advance(gap)
@@ -180,3 +181,37 @@ def test_a_record_that_cannot_be_written_never_stops_a_resume(lab, clock, monkey
     (lab.state / "boots.json").mkdir()  # a directory where the file should be
     hook(lab, monkeypatch, "boot-2")
     assert lab.calls("grove.log")[0]["stdin"] == "go"
+
+
+def test_unarmed_boots_inside_the_window_are_not_a_loop(lab, clock, monkeypatch):
+    for i in range(3):  # a person rebooting for an update
+        hook(lab, monkeypatch, f"u{i}")
+        clock.advance(60)
+    assert record(lab)["crash_loop"] is None
+    assert boot.main(["arm", "--prompt", "x"]) == 0
+
+
+def test_an_unarmed_boot_breaks_a_run_of_failures(lab, clock, monkeypatch):
+    lab.touch("fail_msg", "bad")
+    for i in range(2):
+        boot.main(["arm", "--prompt", "x"])
+        reboot(monkeypatch, f"f{i}")
+        lab.touch("server_up")
+        boot.main(RUN)
+        clock.advance(60)
+    hook(lab, monkeypatch, "person")  # nothing armed: it came up
+    clock.advance(60)
+    boot.main(["arm", "--prompt", "x"])
+    reboot(monkeypatch, "f9")
+    boot.main(RUN)
+    assert record(lab)["crash_loop"] is None
+
+
+def test_a_loop_of_boots_that_never_reached_the_hook_is_caught_on_the_first_boot_back(lab, clock, monkeypatch):
+    boot.main(["arm", "--prompt", "continue"])
+    lab.reboots(-1, -30, -60, -90, -120)  # four boots never reached the hook, then this one
+    hook(lab, monkeypatch, "boot-back")
+    b = record(lab)["boots"]
+    assert sum(1 for x in b if x.get("hung")) == 3  # capped at the loop limit
+    assert record(lab)["crash_loop"]["boots"] == 3
+    assert boot.main(["arm", "--prompt", "x"]) == 1
