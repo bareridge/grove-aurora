@@ -204,6 +204,7 @@ def mark_ok() -> bool:
         rec["boots"].append(entry)
     entry["ok"] = True
     entry["ok_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    entry["ok_ts"] = time.time()
     save_record(rec)
     return True
 
@@ -320,6 +321,8 @@ def cmd_preflight(args) -> int:
 # --- status / disarm -----------------------------------------------------------------------
 
 def status_data() -> dict:
+    from grove_aurora import deadman
+
     armed = load_armed()
     try:
         now = boot_id()
@@ -328,7 +331,8 @@ def status_data() -> dict:
     rec = load_record()
     here = next((b for b in rec["boots"] if b.get("boot_id") == now), None)
     out: dict = {"armed": bool(armed), "boot_id": now, "hook": hook.status(), "last": _read_json(fired_file()),
-                 "hung_boot": bool(here and here.get("hung_before")), "crash_loop": rec["crash_loop"]}
+                 "hung_boot": bool(here and here.get("hung_before")), "crash_loop": rec["crash_loop"],
+                 "deadman": deadman.status_summary()}
     if armed:
         out.update({k: armed.get(k, "") for k in ("repo", "folder", "branch", "agent", "armed_at")})
         out["prompt"] = armed["prompt"]
@@ -357,6 +361,9 @@ def cmd_status(args) -> int:
     if d["crash_loop"]:
         c = d["crash_loop"]
         print(f"crash loop: {c['boots']} boots within {c['minutes']} minutes, none came up (since {c['detected_at']}); arm is refused until `grove boot clear`")
+    dm = d.get("deadman") or {}
+    if dm.get("armed"):
+        print(f"deadman: armed for {dm['minutes']}m (deadline {dm['deadline_at']})")
     h = d["hook"]
     print("hook: " + (f"{h['method']} ({h['path']})" if h["installed"] else "not installed (grove boot install)"))
     return 0
@@ -558,6 +565,12 @@ def _run(args) -> int:
             mark_ok()  # the agent has its prompt: this boot came up
         except (BootError, OSError) as e:
             log(f"could not mark this boot: {e}")
+        from grove_aurora import deadman
+
+        try:
+            deadman.cancel_on_resume()
+        except (BootError, OSError) as e:
+            log(f"could not cancel deadman on resume: {e}")
     return 0 if sent else 1
 
 
@@ -612,6 +625,10 @@ def parser() -> argparse.ArgumentParser:
     i.set_defaults(fn=cmd_install)
     u = sub.add_parser("uninstall", help="remove the login hook")
     u.set_defaults(fn=cmd_uninstall)
+    from grove_aurora import deadman
+
+    dm = sub.add_parser("deadman", help="connectivity dead-man's switch: arm, status, cancel, verify, check, watch")
+    deadman.add_subcommands(dm)
     return p
 
 
