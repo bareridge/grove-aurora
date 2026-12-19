@@ -126,6 +126,7 @@ def lab(tmp_path, monkeypatch) -> Lab:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(lab.config))
     monkeypatch.setenv("GROVE_AURORA_HOME", str(lab.state))
     monkeypatch.setenv("GROVE_AURORA_BOOT_ID", "boot-1")
+    monkeypatch.setenv("GROVE_AURORA_MACHINE_ID", "lab-machine-1")
     monkeypatch.delenv("GROVE_AURORA_GROVE", raising=False)
     monkeypatch.setenv("GROVE_DEV", str(lab.dev))
     monkeypatch.setenv("FAKE_DIR", str(lab.fake))

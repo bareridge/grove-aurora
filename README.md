@@ -11,6 +11,7 @@ An agent testing a kernel, driver or boot change arms a one-shot hook, then rebo
 ```
 grove boot arm [--preflight] [--prompt <text> | --prompt-file <path>] [--repo <repo> --folder <folder>] [--agent <kind>]
 grove boot preflight [--json] [--repo <repo> --folder <folder>]
+grove boot deadman arm --minutes <N> | status [--json] | cancel | verify [--record] | check [--json] | watch [--poll <seconds>]
 grove boot status [--json]
 grove boot disarm
 grove boot ok
@@ -28,6 +29,12 @@ grove boot uninstall
 - **`preflight`** is a read-only check, before a test boot, that what should bring the machine back is in place. Each check is pass, warn or fail; the exit status is non-zero on a fail; `--json` gives `{"ok", "checks"}`. It checks: the login hook is installed and, for systemd, enabled; the boot ID is readable; on Linux, a hardware watchdog exists (`/sys/class/watchdog/*`) and systemd's runtime and reboot watchdogs are on (`systemctl show`, a warn when off), both shown as `n/a` on macOS, which has neither; a network route; herdr (warn when not running, fail when missing); free space in the home folder (warn under 1 GiB, fail under 100 MiB); no crash loop recorded (a fail when the boot record in `boots.json` holds one, until `grove boot clear`); and the extra checks of the repo being tested.
   - **Extra checks** are listed in `.grove-aurora-preflight.json` at the root of the worktree: `{"checks": [{"name": "...", "command": ["prog", "arg"]}]}`. Each command runs in the worktree (30 s limit): exit 0 passes, 2 warns, anything else fails, its last output line is the detail. Device-specific checks belong in the repo under test, not in this plugin. They run only for `preflight` and `arm --preflight`.
   - **`arm --preflight`** runs it first and refuses to arm on a fail. Without the option, `arm` only prints a one-line hint when preflight would fail (without the herdr check or the extra checks, which would start processes).
+
+- **`deadman`** is an unprivileged connectivity dead-man's switch stored under `~/.grove/aurora/`:
+  - **Machine-local config** (`~/.grove/aurora/deadman.config.json`, never in this repo): `{"recovery_command": [...]}`, with optional `"arm_command"` (supports `{minutes}` placeholder) and `"cancel_command"`. Privileged wrappers (`sudo`, `su`, `doas`, `pkexec`) are refused; the plugin never runs `sudo` and never reboots by its own choice. On Linux, the default kernel stays on the known-good stable kernel (test kernels are one-shot booted), so a plain reboot configured by the owner returns to the stable kernel.
+  - **Verified gate:** `arm --minutes N` refuses unless the recovery command has been verified on that machine (`deadman verify`, which runs the configured command with `GROVE_AURORA_DEADMAN_VERIFY=1`, or `deadman verify --record` to record manual verification after checking the executable exists). Changing the machine ID or `recovery_command` requires verifying again.
+  - **Fire conditions:** After `N` minutes, `check` / `watch` fires the configured `recovery_command` once (atomically consuming `deadman.json`) if no good mark has been recorded OR `grove boot preflight`'s network reachability check fails. A stale good mark from before `arm` on the same boot does not suppress firing.
+  - **Resume cancellation:** Once `grove boot run` delivers the prompt on a new boot and `preflight`'s network check passes, it cancels the armed deadman (running optional `cancel_command`). `status` is strictly read-only.
 
 ### Hung boots and crash loops
 
@@ -78,6 +85,7 @@ uv run pytest            # -n 2 by default
 | `grove_aurora/cli.py` | the plugin protocol: `grove-plugin info`, `status`, `action`, `run` |
 | `grove_aurora/boot.py` | `grove boot`: state, `arm`, `run`, `status`, `disarm` |
 | `grove_aurora/preflight.py` | `grove boot preflight`: the read-only checks |
+| `grove_aurora/deadman.py` | `grove boot deadman`: the connectivity dead-man's switch |
 | `grove_aurora/track.py` | the boot record: hung boots and crash loops |
 | `grove_aurora/hook.py` | the login hook: the systemd user unit and the autostart entry |
 | `tests/` | the suite; `conftest.py` has the fakes |
@@ -87,4 +95,4 @@ Pull requests go to `edge`; `main` is released from it.
 
 ## Planned
 
-Lab tooling on top of `grove boot`: a connectivity dead-man's switch and a multi-boot plan-and-acknowledge runner.
+Lab tooling on top of `grove boot`: a multi-boot plan-and-acknowledge runner.
