@@ -516,6 +516,19 @@ def cmd_run(args) -> int:
             signal.signal(n, h)
 
 
+def _plan_hook(state: dict, found: dict, sent: bool) -> None:
+    """Record the firing against its boot plan step, if it had one. Never raises: a resume that failed
+    early must still leave the step resume-failed (and the owner told), not armed."""
+    if not state.get("plan_step"):
+        return
+    from grove_aurora import plan
+
+    try:
+        plan.on_resume(state, found, sent)
+    except (BootError, OSError) as e:
+        log(f"could not record the plan step: {e}")
+
+
 def _run(args) -> int:
     try:
         found = track_boot()
@@ -541,12 +554,14 @@ def _run(args) -> int:
             while not network_up():
                 if time.monotonic() >= deadline:
                     finish(state, "failed", "the network did not come up")
+                    _plan_hook(state, found, False)
                     return 1
                 time.sleep(POLL)
         started = False
         while not herdr_up():
             if time.monotonic() >= deadline:
                 finish(state, "failed", "herdr did not come up")
+                _plan_hook(state, found, False)
                 return 1
             if not started:
                 start_herdr()
@@ -555,11 +570,14 @@ def _run(args) -> int:
         sent, detail = deliver(state, deadline)
     except SystemExit as e:
         finish(state, "failed", f"stopped (signal {e.code - 128}) before it finished" if isinstance(e.code, int) and e.code > 128 else "stopped before it finished")
+        _plan_hook(state, found, False)
         raise
     except BaseException as e:  # disarmed already: record why, never retry
         finish(state, "failed", f"{type(e).__name__}: {e}")
+        _plan_hook(state, found, False)
         raise
     finish(state, "delivered" if sent else "failed", detail)
+    _plan_hook(state, found, sent)
     if sent:
         try:
             mark_ok()  # the agent has its prompt: this boot came up
@@ -625,8 +643,10 @@ def parser() -> argparse.ArgumentParser:
     i.set_defaults(fn=cmd_install)
     u = sub.add_parser("uninstall", help="remove the login hook")
     u.set_defaults(fn=cmd_uninstall)
-    from grove_aurora import deadman
+    from grove_aurora import deadman, plan
 
+    pl = sub.add_parser("plan", help="multi-boot plan runner: run, status, record, reset")
+    plan.add_subcommands(pl)
     dm = sub.add_parser("deadman", help="connectivity dead-man's switch: arm, status, cancel, verify, check, watch")
     deadman.add_subcommands(dm)
     return p

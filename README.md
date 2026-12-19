@@ -12,6 +12,7 @@ An agent testing a kernel, driver or boot change arms a one-shot hook, then rebo
 grove boot arm [--preflight] [--prompt <text> | --prompt-file <path>] [--repo <repo> --folder <folder>] [--agent <kind>]
 grove boot preflight [--json] [--repo <repo> --folder <folder>]
 grove boot deadman arm --minutes <N> | status [--json] | cancel | verify [--record] | check [--json] | watch [--poll <seconds>]
+grove boot plan run [--minutes <N>] [--approve-timeout <time>] | status [--json] | record <id> pass|fail [--note <text>] | reset [--step <id>]
 grove boot status [--json]
 grove boot disarm
 grove boot ok
@@ -87,12 +88,17 @@ uv run pytest            # -n 2 by default
 | `grove_aurora/preflight.py` | `grove boot preflight`: the read-only checks |
 | `grove_aurora/deadman.py` | `grove boot deadman`: the connectivity dead-man's switch |
 | `grove_aurora/track.py` | the boot record: hung boots and crash loops |
+| `grove_aurora/plan.py` | `grove boot plan`: the multi-boot plan-and-acknowledge runner |
 | `grove_aurora/hook.py` | the login hook: the systemd user unit and the autostart entry |
 | `tests/` | the suite; `conftest.py` has the fakes |
 | `.github/workflows/test.yml` | CI: the tests on Linux and macOS |
 
 Pull requests go to `edge`; `main` is released from it.
 
-## Planned
+## `grove boot plan`: a plan of test boots, each acknowledged
 
-Lab tooling on top of `grove boot`: a multi-boot plan-and-acknowledge runner.
+A `boot-plan.json` in the worktree lists the boots in order: `{"boots": [{"id", "boot", "check", "pass", "title"?, "deadman_minutes"?}, ...]}`.
+
+- **`plan run`** takes the next boot: full preflight, then a `grove approve` on the owner's phone naming the boot, then the dead-man's switch (`--minutes`, else the step's `deadman_minutes`, else 10; it must be configured and verified, checked before anyone is asked and armed once approved so its window is not spent waiting), then `grove boot arm` with a prompt naming the step. It never reboots: the agent does, once acknowledged. A denied or expired approval, or any failure, leaves nothing armed.
+- **After the boot**, `grove boot run` records the step as `booted` and the agent runs its check and `plan record <id> pass|fail`. A crash loop, a hung boot, a resume that could not deliver or a failed check stops the plan (and notifies the owner) until a person runs `plan reset`.
+- **`plan status`** shows each boot's result. Results live in `~/.grove/aurora/plans/`, not in the plan file.
