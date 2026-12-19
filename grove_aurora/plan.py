@@ -104,7 +104,8 @@ def next_step(steps: list[dict], res: dict) -> tuple[dict | None, str]:
             return s, ""
         note = res["steps"][s["id"]].get("detail", "")
         if st == ARMED:
-            return None, f'boot "{s["id"]}" is armed and has not come back yet: reboot, or `grove boot disarm` and `grove boot plan reset --step {s["id"]}`.'
+            return None, (f'boot "{s["id"]}" is armed and has not rebooted yet: reboot, or `grove boot disarm` and `grove boot plan reset --step {s["id"]}`. '
+                         "(Once the machine has rebooted the arm is consumed: the step is then booted, or stopped, never armed.)")
         if st == BOOTED:
             return None, f'boot "{s["id"]}" came up but its check is not recorded: run it, then `grove boot plan record {s["id"]} pass|fail`.'
         return None, (f'the plan is stopped at "{s["id"]}" ({st}{": " + note if note else ""}). A person looks, then '
@@ -179,7 +180,12 @@ def cmd_run(args) -> int:
     if not yes:
         boot.log(f'boot "{step["id"]}" not acknowledged: {nope}')
         raise boot.BootError(f'boot "{step["id"]}" not approved ({nope}): nothing armed.')
-    # 4. dead-man, then boot arm; a failure of either leaves nothing armed.
+    # 4. the approval may have taken minutes: the preflight failures are checked again.
+    again = preflight.failed(preflight.run_checks(path))
+    if again:
+        print(preflight.render(again), file=sys.stderr)
+        raise boot.BootError(f'preflight failed after approval ({len(again)}): boot "{step["id"]}" not started, nothing armed.')
+    # 5. dead-man, then boot arm; a failure of anything from here on leaves nothing armed.
     deadman.arm(minutes)
     try:
         boot.disarm()
@@ -189,10 +195,11 @@ def cmd_run(args) -> int:
         state = boot.load_armed()
         state["plan_step"], state["plan_boot"], state["plan_total"] = step["id"], n, len(steps)
         boot._write_json(boot.armed_file(), state)
+        set_state(repo, folder, step["id"], ARMED, f"dead-man {minutes}m")
     except BaseException:
+        boot.disarm()
         deadman.cancel(reason="plan: could not arm the resume", strict_cancel_cmd=False)
         raise
-    set_state(repo, folder, step["id"], ARMED, f"dead-man {minutes}m")
     print(f'Boot {n}/{len(steps)} "{step["id"]}" acknowledged and armed (dead-man {minutes}m). Reboot when ready; the plugin does not reboot.')
     return 0
 

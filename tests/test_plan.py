@@ -144,3 +144,43 @@ def test_approve_maps_grove_approve_exit_codes(lab, monkeypatch):
         lab.touch("code", str(code))
         got, why = plan.approve(STEPS[0], 1, 2, "proj", "GH-1-Thing", 5, "1m")
         assert got is ok and (ok or why)
+
+
+def test_resume_that_fails_early_marks_the_step_and_notifies(pl, clock, monkeypatch, capsys):
+    run("run")
+    notes = []
+    monkeypatch.setattr(boot, "notify", lambda t, b: notes.append((t, b)))
+    monkeypatch.setenv("GROVE_AURORA_BOOT_ID", "boot-2")
+    pl.touch("never_up")  # herdr never comes up
+    assert boot.main(["run", "--timeout", "5", "--no-network-check"]) == 1
+    assert status()[0]["s1"] == "resume-failed"
+    assert notes and "resume-failed" in notes[0][1]
+    capsys.readouterr()
+    assert run("run") == 1
+    err = capsys.readouterr().err
+    assert "stopped at" in err and "reboot, or" not in err
+
+
+def test_armed_message_says_a_consumed_arm_already_rebooted(pl, capsys):
+    run("run")
+    capsys.readouterr()
+    run("run")
+    assert "arm is consumed" in capsys.readouterr().err
+
+
+def test_write_failure_after_arming_leaves_nothing_armed(pl, monkeypatch):
+    def boom(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(plan, "set_state", boom)
+    with pytest.raises(OSError):
+        run("run")
+    assert boot.load_armed() is None and deadman.load_armed() is None
+
+
+def test_preflight_is_rechecked_after_approval(pl, monkeypatch, capsys):
+    results = iter([[preflight.check("x", preflight.PASS, "ok")], [preflight.check("net", preflight.FAIL, "down")]])
+    monkeypatch.setattr(preflight, "run_checks", lambda wt, quick=False: next(results))
+    assert run("run") == 1
+    assert len(pl.calls_approve) == 1
+    assert "after approval" in capsys.readouterr().err
+    assert boot.load_armed() is None and deadman.load_armed() is None
