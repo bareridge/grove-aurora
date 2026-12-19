@@ -560,6 +560,13 @@ def _run(args) -> int:
         finish(state, "failed", f"{type(e).__name__}: {e}")
         raise
     finish(state, "delivered" if sent else "failed", detail)
+    if state.get("plan_step"):
+        from grove_aurora import plan
+
+        try:
+            plan.on_resume(state, found, sent)
+        except (BootError, OSError) as e:
+            log(f"could not record the plan step: {e}")
     if sent:
         try:
             mark_ok()  # the agent has its prompt: this boot came up
@@ -627,6 +634,10 @@ def parser() -> argparse.ArgumentParser:
     u.set_defaults(fn=cmd_uninstall)
     from grove_aurora import deadman
 
+    from grove_aurora import plan
+
+    pl = sub.add_parser("plan", help="multi-boot plan runner: run, status, record, reset")
+    plan.add_subcommands(pl)
     dm = sub.add_parser("deadman", help="connectivity dead-man's switch: arm, status, cancel, verify, check, watch")
     deadman.add_subcommands(dm)
     return p
