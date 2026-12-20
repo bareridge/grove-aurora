@@ -4,10 +4,10 @@ name: tests
 
 on:
   pull_request:
-    paths: ["**", "!**.md", "!greptile.json"]
+    paths: ["**", "!**.md"]
   push:
     branches: [main, edge]
-    paths: ["**", "!**.md", "!greptile.json"]
+    paths: ["**", "!**.md"]
 
 concurrency:
   group: tests-${{ github.event.pull_request.number || github.ref }}
