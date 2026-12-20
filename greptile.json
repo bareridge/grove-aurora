@@ -1,4 +1,0 @@
-{
-  "includeBranches": ["main", "edge"],
-  "triggerOnDrafts": false
-}
