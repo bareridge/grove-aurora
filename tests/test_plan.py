@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 import stat
 import sys
+import threading
+import time
 
 import pytest
 
@@ -184,3 +188,133 @@ def test_preflight_is_rechecked_after_approval(pl, monkeypatch, capsys):
     assert len(pl.calls_approve) == 1
     assert "after approval" in capsys.readouterr().err
     assert boot.load_armed() is None and deadman.load_armed() is None
+
+
+
+# --- every way a resume can end must leave the step off `armed` --------------------------------
+
+def resume(pl, monkeypatch, notes=None, up=False):
+    """Arm step s1, 'reboot', and fire the resume. herdr never comes up unless `up`."""
+    run("run")
+    notes = [] if notes is None else notes
+    monkeypatch.setattr(boot, "notify", lambda t, b: notes.append((t, b)))
+    monkeypatch.setenv("GROVE_AURORA_BOOT_ID", "boot-2")
+    pl.touch("server_up" if up else "never_up")
+    return notes
+
+
+def fire():
+    return boot.main(["run", "--timeout", "5", "--no-network-check"])
+
+
+def raising(*a, **k):
+    raise OSError("disk full")
+
+
+@pytest.mark.parametrize("how", ["timeout", "systemexit", "baseexception", "delivered"])
+def test_finish_raising_never_leaves_the_step_armed(pl, clock, monkeypatch, how):
+    notes = resume(pl, monkeypatch, up=how == "delivered")
+    monkeypatch.setattr(boot, "finish", raising)
+    if how == "systemexit":
+        monkeypatch.setattr(boot, "herdr_up", lambda: (_ for _ in ()).throw(SystemExit(143)))
+    if how == "baseexception":
+        monkeypatch.setattr(boot, "herdr_up", lambda: (_ for _ in ()).throw(KeyboardInterrupt()))
+    try:
+        fire()
+    except (SystemExit, KeyboardInterrupt):
+        assert how in ("systemexit", "baseexception")
+    want = "booted" if how == "delivered" else "resume-failed"
+    assert status()[0]["s1"] == want
+    assert (how == "delivered") or (notes and "resume-failed" in notes[0][1])
+
+
+def test_on_resume_failing_is_retried_as_resume_failed_and_notifies(pl, clock, monkeypatch):
+    notes = resume(pl, monkeypatch)
+    real, n = plan.set_state, {"n": 0}
+
+    def flaky(*a, **k):
+        n["n"] += 1
+        if n["n"] == 1:
+            raise ValueError("odd record")
+        return real(*a, **k)
+    monkeypatch.setattr(plan, "set_state", flaky)
+    fire()
+    assert status()[0]["s1"] == "resume-failed"
+    assert notes and "resume-failed" in notes[-1][1]
+
+
+def test_disk_error_is_told_and_status_reads_the_stale_arm_from_the_boot_id(pl, clock, monkeypatch, capsys):
+    notes = resume(pl, monkeypatch)
+    real = plan.set_state
+    monkeypatch.setattr(plan, "set_state", raising)
+    monkeypatch.setattr(boot, "finish", raising)
+    fire()
+    monkeypatch.setattr(plan, "set_state", real)
+    assert notes and "resume-failed" in notes[0][1]
+    # the file still says armed, but it was armed in boot-1 and this is boot-2 with nothing waiting
+    assert plan.load_results("proj", "GH-1-Thing")["steps"]["s1"]["state"] == "armed"
+    assert status()[0]["s1"] == "resume-failed"
+    capsys.readouterr()
+    assert run("status") == 0 and "resume-failed" in capsys.readouterr().out
+    assert run("run") == 1
+    err = capsys.readouterr().err
+    assert "stopped at" in err and "resume-failed" in err and "reboot, or" not in err
+    assert run("record", "s1", "pass") == 1
+
+
+def test_an_arm_still_waiting_to_fire_is_not_called_stale(pl, monkeypatch):
+    run("run")
+    monkeypatch.setenv("GROVE_AURORA_BOOT_ID", "boot-2")  # rebooted, the hook has not run yet
+    assert status()[0]["s1"] == "armed"
+    monkeypatch.setenv("GROVE_AURORA_BOOT_ID", "boot-1")
+    assert status()[0]["s1"] == "armed"
+
+
+def test_sigterm_in_the_middle_leaves_a_result_and_a_stopped_step(pl, clock, monkeypatch):
+    notes = resume(pl, monkeypatch, up=True)
+
+    def stopped(*a, **k):
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(1)
+    monkeypatch.setattr(boot, "deliver", stopped)
+    with pytest.raises(SystemExit):
+        fire()
+    assert status()[0]["s1"] == "resume-failed"
+    assert json.loads(boot.fired_file().read_text())["result"] == "failed"
+
+
+def test_sigterm_while_concluding_is_held_off(pl, clock, monkeypatch):
+    resume(pl, monkeypatch)
+    real = boot.finish
+
+    def finish_then_signal(*a, **k):
+        os.kill(os.getpid(), signal.SIGTERM)  # a second stop arrives mid-record
+        real(*a, **k)
+    monkeypatch.setattr(boot, "finish", finish_then_signal)
+    assert fire() == 1  # it was ignored: no SystemExit, and the plan hook still ran
+    assert status()[0]["s1"] == "resume-failed"
+    assert signal.getsignal(signal.SIGTERM) is not signal.SIG_IGN
+
+
+def test_two_hooks_at_once_fire_one_prompt_and_one_record(pl, clock, monkeypatch):
+    notes = resume(pl, monkeypatch, up=True)
+    got, barrier = [], threading.Barrier(2)
+
+    def take():
+        barrier.wait()
+        got.append(boot.consume())
+    ts = [threading.Thread(target=take) for _ in range(2)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert sum(g is not None for g in got) == 1
+
+
+def test_a_second_hook_after_the_first_changes_nothing(pl, clock, monkeypatch):
+    resume(pl, monkeypatch, up=True)
+    assert fire() == 0
+    before = (pl.fake / "grove.log").read_text()
+    h = plan.load_results("proj", "GH-1-Thing")["steps"]["s1"]["history"]
+    assert fire() == 0
+    assert (pl.fake / "grove.log").read_text() == before  # no second prompt
+    assert plan.load_results("proj", "GH-1-Thing")["steps"]["s1"]["history"] == h
+    assert status()[0]["s1"] == "booted"

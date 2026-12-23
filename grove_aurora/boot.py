@@ -518,15 +518,49 @@ def cmd_run(args) -> int:
 
 def _plan_hook(state: dict, found: dict, sent: bool) -> None:
     """Record the firing against its boot plan step, if it had one. Never raises: a resume that failed
-    early must still leave the step resume-failed (and the owner told), not armed."""
-    if not state.get("plan_step"):
+    early must still leave the step resume-failed (and the owner told), not armed. If recording fails,
+    resume-failed is tried once more, and the owner is told either way. (If even that cannot be written,
+    `plan status` and `plan run` see from the boot ID that the arm is stale: plan.effective_results.)"""
+    sid = state.get("plan_step")
+    if not sid:
         return
-    from grove_aurora import plan
-
     try:
+        from grove_aurora import plan
+
         plan.on_resume(state, found, sent)
-    except (BootError, OSError) as e:
+        return
+    except Exception as e:
         log(f"could not record the plan step: {e}")
+    repo, folder = state.get("repo", ""), state.get("folder", "")
+    detail = "the resume's own bookkeeping failed"
+    try:
+        from grove_aurora import plan
+
+        plan.set_state(repo, folder, sid, plan.RESUME_FAILED, detail)
+    except Exception as e:
+        log(f"could not record resume-failed either: {e}")
+        detail += "; it could not be written, so `grove boot plan status` works the step out from the boot ID"
+    notify("Boot plan stopped", f'{repo}/{folder}: boot "{sid}" resume-failed. {detail}.')
+
+
+def _conclude(state: dict, found: dict, result: str, detail: str, sent: bool) -> None:
+    """The one place a firing ends: its result file, then its plan step. Every way `run` can end after the
+    arm was consumed comes through here, and neither half can stop the other, raise, or be cut short by a
+    stop signal (a second SIGTERM must not leave the step armed). It never reboots and never prompts."""
+    held = {}
+    try:
+        held = {n: signal.signal(n, signal.SIG_IGN) for n in (signal.SIGTERM, signal.SIGHUP)}
+    except ValueError:  # not the main thread
+        pass
+    try:
+        try:
+            finish(state, result, detail)
+        except Exception as e:
+            log(f"could not write the result: {e}")
+        _plan_hook(state, found, sent)
+    finally:
+        for n, h in held.items():
+            signal.signal(n, h)
 
 
 def _run(args) -> int:
@@ -541,43 +575,40 @@ def _run(args) -> int:
     state = consume()
     if state is None:
         return 0
-    if found["hung"]:
-        state["prompt"] = HUNG_NOTE + "\n\n" + state["prompt"]
-    if found["loop"]:
-        state["prompt"] = (f"NOTE: a boot crash loop is recorded ({found['loop']['boots']} boots within {found['loop']['minutes']} minutes, none came up). "
-                           "Another arm is refused until a person clears it.\n\n" + state["prompt"])
-    state["fired_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    try:
+    sent, result, detail = False, "failed", "stopped before it finished"
+    try:  # from here the arm is gone: whatever happens, _conclude records it
+        if found["hung"]:
+            state["prompt"] = HUNG_NOTE + "\n\n" + state["prompt"]
+        if found["loop"]:
+            state["prompt"] = (f"NOTE: a boot crash loop is recorded ({found['loop']['boots']} boots within {found['loop']['minutes']} minutes, none came up). "
+                               "Another arm is refused until a person clears it.\n\n" + state["prompt"])
+        state["fired_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
         log(f"rebooted: resuming {state['repo']}/{state['folder']} (disarmed first)")
         deadline = time.monotonic() + args.timeout
         if not args.no_network_check:
             while not network_up():
                 if time.monotonic() >= deadline:
-                    finish(state, "failed", "the network did not come up")
-                    _plan_hook(state, found, False)
+                    _conclude(state, found, "failed", "the network did not come up", False)
                     return 1
                 time.sleep(POLL)
         started = False
         while not herdr_up():
             if time.monotonic() >= deadline:
-                finish(state, "failed", "herdr did not come up")
-                _plan_hook(state, found, False)
+                _conclude(state, found, "failed", "herdr did not come up", False)
                 return 1
             if not started:
                 start_herdr()
                 started = True
             time.sleep(POLL)
         sent, detail = deliver(state, deadline)
+        result = "delivered" if sent else "failed"
     except SystemExit as e:
-        finish(state, "failed", f"stopped (signal {e.code - 128}) before it finished" if isinstance(e.code, int) and e.code > 128 else "stopped before it finished")
-        _plan_hook(state, found, False)
+        _conclude(state, found, "failed", f"stopped (signal {e.code - 128}) before it finished" if isinstance(e.code, int) and e.code > 128 else "stopped before it finished", sent)
         raise
     except BaseException as e:  # disarmed already: record why, never retry
-        finish(state, "failed", f"{type(e).__name__}: {e}")
-        _plan_hook(state, found, False)
+        _conclude(state, found, "failed", f"{type(e).__name__}: {e}", sent)
         raise
-    finish(state, "delivered" if sent else "failed", detail)
-    _plan_hook(state, found, sent)
+    _conclude(state, found, result, detail, sent)
     if sent:
         try:
             mark_ok()  # the agent has its prompt: this boot came up
