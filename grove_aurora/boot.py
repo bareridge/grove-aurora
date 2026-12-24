@@ -502,7 +502,7 @@ def wait_restored(state: dict, deadline: float) -> None:
     whose state is known, or herdr's snapshot has stopped changing (nothing more is coming). Reading the
     snapshot sends nothing. A herdr that cannot give one is not waited for (as before)."""
     stop = min(deadline, time.monotonic() + RESTORE_WAIT)
-    last, same = None, 0
+    last, same, last_text = None, 0, None
     while True:
         snap = herdr_snapshot()
         if snap is None:
@@ -510,8 +510,19 @@ def wait_restored(state: dict, deadline: float) -> None:
             return
         exists, agents = target_agents(snap, state)
         if any(p.get("agent_status") not in (None, "unknown") for p in agents):
-            log("herdr has restored the worktree's agent")
-            return
+            # The snapshot lists the agent before its pane can be read or typed into (GH-21): done only when
+            # the pane's screen reads, and reads the same twice in a row.
+            pane = pick_pane(snap, state)
+            text = pane_text(pane["pane_id"]) if pane else None
+            if text is not None and text == last_text:
+                log("herdr has restored the worktree's agent")
+                return
+            last_text = text
+            if time.monotonic() >= stop:
+                log("the worktree's agent is listed but its screen was not readable and steady in time: going on")
+                return
+            time.sleep(POLL)
+            continue
         view = json.dumps([snap.get("workspaces"), snap.get("panes")], sort_keys=True, default=str)
         same = same + 1 if view == last else 0
         last = view
@@ -599,21 +610,27 @@ def _squash(text: str) -> str:
 PROMPT_MARK = "❯"  # the agent's input marker: what stands after the last one is the input box (claude's), the rest is scrollback
 
 
-def screen_read(pane_id: str, marker: str) -> tuple[int, bool | None] | None:
-    """(how many times marker is on the pane's recent screen and scrollback, whether it stands in the input
-    box); None when the screen cannot be read. In the box only if it stands after the last prompt marker;
-    None when the screen has no prompt marker (an agent whose box cannot be told apart)."""
+def pane_text(pane_id: str) -> str | None:
+    """The pane's recent screen as text; None when it cannot be read."""
     try:
         r = subprocess.run(["herdr", "pane", "read", pane_id, "--source", "recent-unwrapped", "--lines", "800"],
                            capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if r.returncode != 0:
+    return r.stdout if r.returncode == 0 else None
+
+
+def screen_read(pane_id: str, marker: str) -> tuple[int, bool | None] | None:
+    """(how many times marker is on the pane's recent screen and scrollback, whether it stands in the input
+    box); None when the screen cannot be read. In the box only if it stands after the last prompt marker;
+    None when the screen has no prompt marker (an agent whose box cannot be told apart)."""
+    out = pane_text(pane_id)
+    if out is None:
         return None
-    n = _squash(r.stdout).count(marker)
-    if PROMPT_MARK not in r.stdout:
+    n = _squash(out).count(marker)
+    if PROMPT_MARK not in out:
         return n, None
-    return n, marker in r.stdout.rsplit(PROMPT_MARK, 1)[1]
+    return n, marker in out.rsplit(PROMPT_MARK, 1)[1]
 
 
 def screen_count(pane_id: str, marker: str) -> int | None:
@@ -678,8 +695,11 @@ def settle_unclear(state: dict, token: str, busy_before: bool | None, deadline: 
         status = pane.get("agent_status") if pane else None
         if pane and status not in (None, "unknown"):
             got = screen_read(pane["pane_id"], token)
-            if got is None:
-                return "unknown", "the agent's screen cannot be read"
+            if got is None:  # a pane just restored may not read yet: look again until the settle time is over
+                if time.monotonic() >= stop:
+                    return "unknown", "the agent's screen cannot be read"
+                time.sleep(POLL)
+                continue
             n, in_box = got
             idle = status in ("idle", "done")
             idle_seen = idle_seen or idle

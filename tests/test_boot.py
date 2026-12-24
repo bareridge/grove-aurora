@@ -420,7 +420,7 @@ def test_a_line_that_is_not_on_an_idle_agents_screen_is_retried(lab, clock, monk
 
 def test_an_unclear_failure_stays_a_failure_when_the_screen_cannot_be_read(lab, clock, monkeypatch):
     typed_then_error(lab, "working")
-    lab.touch("pane_read_fail")
+    lab.touch("read_fails_once_typed")  # readable until grove open has typed, never again
     assert go(lab, monkeypatch, "--prompt", "do the thing") == 1
     assert len(lab.calls("grove.log")) == 1 and fired(lab)["result"] == "failed" and no_ok_mark(lab)
 
@@ -491,9 +491,9 @@ def test_a_fast_start_is_waited_for_before_any_enter(lab, clock, monkeypatch):
 
 
 def test_a_busy_agent_whose_screen_never_shows_the_token_is_unknown_not_retried(lab, clock, monkeypatch):
-    snap(lab, 0, status="working")  # wait_restored
-    snap(lab, 1, status="working")  # before the send
-    snap(lab, 2, status="idle")     # afterwards: idle, no token: it may still have been typed behind the busy turn
+    snap(lab, 0, status="working")  # wait_restored: two looks, the screen must read the same twice
+    snap(lab, 2, status="working")  # before the send
+    snap(lab, 3, status="idle")     # afterwards: idle, no token: it may still have been typed behind the busy turn
     lab.touch("seq", "grove.HerdrError: pane wFH:p1 not found\nok\n")
     assert go(lab, monkeypatch, "--prompt", "x") == 1
     assert len(lab.calls("grove.log")) == 1 and fired(lab)["result"] == "failed" and no_ok_mark(lab)
@@ -628,3 +628,21 @@ def test_the_token_in_the_input_box_is_told_from_one_in_the_scrollback(monkeypat
         assert boot.screen_read("p", "[resume-abc123]") == want
     monkeypatch.setattr(sp, "run", lambda *a, **k: R("[resume-abc123] no marker here"))
     assert boot.screen_read("p", "[resume-abc123]") == (1, None)
+
+
+# --- GH-21: the snapshot lists the agent before its pane can be read ---------------------------
+
+def test_the_resume_waits_until_the_agents_pane_reads(lab, clock, monkeypatch):
+    snap(lab, 0)  # listed and idle from the start ...
+    lab.touch("pane_read_fails", "3")  # ... but the first 3 reads say "not found"
+    assert go(lab, monkeypatch, "--prompt", "go") == 0
+    reads = [c for c in lab.calls("herdr.log") if c.startswith("pane read")]
+    assert len(reads) >= 5 and len(lab.calls("grove.log")) == 1  # 3 failed, then two equal reads; grove open ran once after
+    assert fired(lab)["result"] == "delivered"
+
+
+def test_a_screen_that_reads_only_late_after_an_unclear_error_is_polled_not_failed(lab, clock, monkeypatch):
+    typed_then_error(lab, "working")
+    lab.touch("pane_read_fails_after_typed", "2")  # once the line was typed, 2 reads fail, then the screen reads
+    assert go(lab, monkeypatch, "--prompt", "go") == 0
+    assert len(lab.calls("grove.log")) == 1 and fired(lab)["result"] == "delivered"
