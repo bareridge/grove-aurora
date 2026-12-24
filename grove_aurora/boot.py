@@ -596,14 +596,30 @@ def _squash(text: str) -> str:
     return " ".join(text.split())
 
 
-def screen_count(pane_id: str, marker: str) -> int | None:
-    """How many times marker is on the pane's recent screen and scrollback; None when it cannot be read."""
+PROMPT_MARK = "❯"  # the agent's input marker: what stands after the last one is the input box (claude's), the rest is scrollback
+
+
+def screen_read(pane_id: str, marker: str) -> tuple[int, bool | None] | None:
+    """(how many times marker is on the pane's recent screen and scrollback, whether it stands in the input
+    box); None when the screen cannot be read. In the box only if it stands after the last prompt marker;
+    None when the screen has no prompt marker (an agent whose box cannot be told apart)."""
     try:
         r = subprocess.run(["herdr", "pane", "read", pane_id, "--source", "recent-unwrapped", "--lines", "800"],
                            capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return _squash(r.stdout).count(marker) if r.returncode == 0 else None
+    if r.returncode != 0:
+        return None
+    n = _squash(r.stdout).count(marker)
+    if PROMPT_MARK not in r.stdout:
+        return n, None
+    return n, marker in r.stdout.rsplit(PROMPT_MARK, 1)[1]
+
+
+def screen_count(pane_id: str, marker: str) -> int | None:
+    """How many times marker is on the pane's recent screen and scrollback; None when it cannot be read."""
+    got = screen_read(pane_id, marker)
+    return None if got is None else got[0]
 
 
 def press_enter(pane_id: str) -> bool:
@@ -649,7 +665,8 @@ def settle_unclear(state: dict, token: str, busy_before: bool | None, deadline: 
     ("not_sent", ...): only when nothing in this call hinted at the line: the agent was idle before the send, is
     idle without the token on two reads, and the token was never seen, no Enter pressed, no turn started.
     Everything else is
-    ("unknown", why), which the caller fails on and never retries."""
+    ("unknown", why), which the caller fails on and never retries. Also used after a grove open that exited 0:
+    Enter pressed again on each look while the line sits in an idle agent's input (GH-19)."""
     stop = min(deadline, time.monotonic() + SETTLE_WAIT)
     idle_seen, idle_polls, pressed, after, absent = False, 0, False, 0, 0
     seen = worked = False  # any hint in this call that the line was typed: the token on a screen, a turn started
@@ -660,22 +677,29 @@ def settle_unclear(state: dict, token: str, busy_before: bool | None, deadline: 
         pane = pick_pane(snap, state)
         status = pane.get("agent_status") if pane else None
         if pane and status not in (None, "unknown"):
-            n = screen_count(pane["pane_id"], token)
-            if n is None:
+            got = screen_read(pane["pane_id"], token)
+            if got is None:
                 return "unknown", "the agent's screen cannot be read"
+            n, in_box = got
             idle = status in ("idle", "done")
             idle_seen = idle_seen or idle
             seen = seen or n > 0
             worked = worked or (status == "working" and busy_before is False)
             if n and status == "working" and (busy_before is False or idle_seen):
                 return "sent", "the token is on the agent's screen and the agent is working"
+            if n and status == "blocked" and busy_before is False:
+                return "sent", "the token is on the agent's screen and the agent, idle before the send, is blocked: it took the line and asks something"
+            if n and idle and in_box is False and busy_before is not None:
+                return "sent", "the token is in the agent's scrollback, not its input box, and the agent is idle: the turn is already over"
             if n and idle:
                 idle_polls += 1
                 if pressed:
                     after += 1
                     if after >= 3:
                         return "unknown", "the token is in an idle agent's input and Enter did not submit it"
-                elif idle_polls >= 2:
+                if pressed or idle_polls >= 2:
+                    # Enter on a line that is still in the input cannot type it twice, so it is pressed again on
+                    # each look: a freshly restored agent may not take keys at once (GH-19).
                     if not press_enter(pane["pane_id"]):
                         return "unknown", "the token is in an idle agent's input and Enter could not be pressed"
                     pressed = True
@@ -698,9 +722,9 @@ def deliver(state: dict, deadline: float) -> tuple[bool, str]:
     """grove open <repo> <folder> --prompt-file -: restores the worktree's workspace (starting its agent with
     the line as its first message) or types the line into the idle agent already there. grove open works from
     inside herdr only, which a login hook is not: HERDR_ENV=1 says herdr is up, as it now is. The line is a
-    token and a pointer to the private file that holds the prompt. Retried only while the line was certainly
+    token and the prompt (a pointer to the private file for a long or multi-line one). Retried only while the line was certainly
     not sent: grove's own refusals that come before any typing, and an unclear error only once the agent
-    shows it was not typed. An unclear error that is not settled is a failure."""
+    shows it was not typed. An exit 0 is settled the same way, since Enter may have been lost. An unclear error that is not settled is a failure."""
     cmd = [grove_cmd(), "open", state["repo"], state["folder"], "--no-focus", "--prompt-file", "-"]
     if state.get("agent"):
         cmd += ["--agent", state["agent"]]
@@ -725,7 +749,14 @@ def deliver(state: dict, deadline: float) -> tuple[bool, str]:
         except OSError as e:
             return False, f"grove open could not run: {e}"
         if r.returncode == 0:
-            return True, "grove open reported: " + (r.stdout.strip().splitlines() or ["done"])[-1]
+            # Exit 0 only says the line was typed: Enter may have been lost (an agent just restored does not take
+            # keys at once), leaving it unsent in the input box. Same evidence as after an unclear error.
+            said = (r.stdout.strip().splitlines() or ["done"])[-1]
+            # grove open waits for an idle agent before it types, so whatever the agent was doing before does not count
+            verdict, seen = settle_unclear(state, token, False, deadline)
+            if verdict == "sent":
+                return True, f'grove open reported "{said}", and {seen}'
+            return False, f'grove open reported "{said}", but {seen if verdict != "not_sent" else "the token never showed on the agent"} (not tried again)'
         err = r.stderr.strip()
         why = (err.splitlines() or [f"exit {r.returncode}"])[-1]
         if NOT_SENT.search(err):
