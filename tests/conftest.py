@@ -90,6 +90,7 @@ if has("seq"):  # one line per call: "ok", or an error message ("|typed": the pr
         if first != "ok":
             msg, _, how = first.partition("|")
             if how == "typed": open(os.path.join(d, "pane.txt"), "a").write(rec["stdin"] + "\\n")
+            if how == "touched": open(os.path.join(d, "pane.txt"), "a").close()  # the screen exists but does not show the line
             print(msg, file=sys.stderr); sys.exit(1)
 if has("restored_needed") and not has("restored"):
     print("grove.HerdrError: pane wFH:p1 not found", file=sys.stderr); sys.exit(1)

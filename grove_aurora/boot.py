@@ -499,7 +499,8 @@ def target_agents(snap: dict, state: dict) -> tuple[bool, list[dict]]:
 def wait_restored(state: dict, deadline: float) -> None:
     """herdr answers before it has restored its panes: grove open then fails on a pane that is not there yet,
     or starts a second agent next to the one about to appear. Wait until the worktree's workspace has an agent
-    whose state is known, or herdr's snapshot has stopped changing (nothing more is coming). Reading the
+    whose state is known, or herdr's snapshot has stopped changing (nothing more is coming). A listed agent counts only once its pane's
+    screen reads, the same twice in a row (GH-21). Reading the
     snapshot sends nothing. A herdr that cannot give one is not waited for (as before)."""
     stop = min(deadline, time.monotonic() + RESTORE_WAIT)
     last, same, last_text = None, 0, None
@@ -694,6 +695,10 @@ def settle_unclear(state: dict, token: str, busy_before: bool | None, deadline: 
         pane = pick_pane(snap, state)
         status = pane.get("agent_status") if pane else None
         if pane and status not in (None, "unknown"):
+            # What the snapshot says is evidence however the screen reads: take it before any `continue` or return
+            idle = status in ("idle", "done")
+            idle_seen = idle_seen or idle
+            worked = worked or (status in ("working", "blocked") and busy_before is False)
             got = screen_read(pane["pane_id"], token)
             if got is None:  # a pane just restored may not read yet: look again until the settle time is over
                 if time.monotonic() >= stop:
@@ -701,10 +706,7 @@ def settle_unclear(state: dict, token: str, busy_before: bool | None, deadline: 
                 time.sleep(POLL)
                 continue
             n, in_box = got
-            idle = status in ("idle", "done")
-            idle_seen = idle_seen or idle
             seen = seen or n > 0
-            worked = worked or (status == "working" and busy_before is False)
             if n and status == "working" and (busy_before is False or idle_seen):
                 return "sent", "the token is on the agent's screen and the agent is working"
             if n and status == "blocked" and busy_before is False:

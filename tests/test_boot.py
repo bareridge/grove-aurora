@@ -646,3 +646,13 @@ def test_a_screen_that_reads_only_late_after_an_unclear_error_is_polled_not_fail
     lab.touch("pane_read_fails_after_typed", "2")  # once the line was typed, 2 reads fail, then the screen reads
     assert go(lab, monkeypatch, "--prompt", "go") == 0
     assert len(lab.calls("grove.log")) == 1 and fired(lab)["result"] == "delivered"
+
+
+def test_a_turn_seen_only_while_the_screen_is_unreadable_is_not_forgotten(lab, clock, monkeypatch):
+    snap(lab, 0)  # idle before the send; grove open fails without typing anything the screen shows
+    lab.touch("snap_typed.0.json", shown(lab, "working"))  # the first look: a turn is running, the read fails
+    lab.touch("snap_typed.1.json", shown(lab, "idle"))     # then it is over and the screen shows no token
+    lab.touch("pane_read_fails_after_typed", "1")
+    lab.touch("seq", "grove.HerdrError: pane wFH:p1 not found|touched\nok\n")
+    assert go(lab, monkeypatch, "--prompt", "go") == 1
+    assert len(lab.calls("grove.log")) == 1 and fired(lab)["result"] == "failed" and no_ok_mark(lab)
