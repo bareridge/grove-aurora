@@ -117,10 +117,27 @@ def _stamp() -> str:
     return boot.time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
 
-def set_state(repo: str, folder: str, sid: str, state: str, detail: str = "") -> None:
+def effective_results(repo: str, folder: str) -> dict:
+    """The results, read for a decision: a step recorded `armed` in a boot that is over is not armed. The
+    boot ID it was armed in is not this boot's, and nothing is waiting to fire it (the arm is consumed), so
+    the resume ran and could not record its outcome: it reads `resume-failed`. Not written back."""
+    res = load_results(repo, folder)
+    now, waiting = boot.boot_id(), boot.load_armed()
+    for sid, e in res["steps"].items():
+        if e.get("state") != ARMED or not e.get("arm_boot_id") or e["arm_boot_id"] == now:
+            continue
+        if waiting and waiting.get("plan_step") == sid and waiting.get("repo") == repo and waiting.get("folder") == folder:
+            continue  # rebooted, and the resume has not fired yet
+        e["state"] = RESUME_FAILED
+        e["detail"] = "the machine rebooted but the resume recorded no outcome (it could not write one)"
+    return res
+
+
+def set_state(repo: str, folder: str, sid: str, state: str, detail: str = "", **extra) -> None:
     res = load_results(repo, folder)
     entry = res["steps"].setdefault(sid, {})
-    entry.update({"state": state, "detail": detail, "at": _stamp()})
+    entry.pop("arm_boot_id", None)
+    entry.update({"state": state, "detail": detail, "at": _stamp(), **extra})
     entry.setdefault("history", []).append({"state": state, "detail": detail, "at": entry["at"]})
     save_results(repo, folder, res)
 
@@ -157,7 +174,7 @@ def approve(step: dict, n: int, total: int, repo: str, folder: str, minutes: int
 def cmd_run(args) -> int:
     repo, folder, path = _worktree(args.repo, args.folder)
     steps = load_plan(path)
-    res = load_results(repo, folder)
+    res = effective_results(repo, folder)
     step, why = next_step(steps, res)
     if step is None:
         print(f"grove boot plan: {why}", file=sys.stderr)
@@ -195,7 +212,7 @@ def cmd_run(args) -> int:
         state = boot.load_armed()
         state["plan_step"], state["plan_boot"], state["plan_total"] = step["id"], n, len(steps)
         boot._write_json(boot.armed_file(), state)
-        set_state(repo, folder, step["id"], ARMED, f"dead-man {minutes}m")
+        set_state(repo, folder, step["id"], ARMED, f"dead-man {minutes}m", arm_boot_id=boot.boot_id())
     except BaseException:
         boot.disarm()
         deadman.cancel(reason="plan: could not arm the resume", strict_cancel_cmd=False)
@@ -233,7 +250,7 @@ def cmd_record(args) -> int:
     steps = load_plan(path)
     if args.step not in [s["id"] for s in steps]:
         raise boot.BootError(f'no boot "{args.step}" in the plan.')
-    res = load_results(repo, folder)
+    res = effective_results(repo, folder)
     st = step_state(res, args.step)
     if st != BOOTED:
         raise boot.BootError(f'boot "{args.step}" is {st}: only a boot that came up ({BOOTED}) takes a check result.')
@@ -264,7 +281,7 @@ def cmd_reset(args) -> int:
 
 def status_data(repo: str, folder: str, path: Path) -> dict:
     steps = load_plan(path)
-    res = load_results(repo, folder)
+    res = effective_results(repo, folder)
     rows = [{"id": s["id"], "title": _text(s, "title"), "boot": s["boot"], "check": s["check"], "pass": s["pass"],
              "state": step_state(res, s["id"]), "detail": res["steps"].get(s["id"], {}).get("detail", ""),
              "at": res["steps"].get(s["id"], {}).get("at", "")} for s in steps]
