@@ -67,7 +67,7 @@ def test_a_hung_test_boot_is_said_first_in_the_resume_prompt(lab, clock, monkeyp
     boot.main(["arm", "--prompt", "continue the driver test"])
     lab.reboots(-1, -30)  # two boots after arm: the test boot, then the one that came back
     hook(lab, monkeypatch, "boot-3")
-    sent = lab.calls("grove.log")[0]["stdin"]
+    sent = lab.prompt()
     assert sent.startswith("NOTE: the test boot you armed never came up")
     assert sent.endswith("continue the driver test")
     assert any(b.get("hung") for b in record(lab)["boots"])
@@ -79,13 +79,13 @@ def test_one_boot_since_arm_is_a_normal_resume(lab, clock, monkeypatch):
     boot.main(["arm", "--prompt", "continue"])
     lab.reboots(-1)
     hook(lab, monkeypatch, "boot-2")
-    assert lab.calls("grove.log")[0]["stdin"] == "continue"
+    assert lab.prompt() == "continue"
 
 
 def test_no_login_records_means_no_claim_of_a_hung_boot(lab, clock, monkeypatch):
     boot.main(["arm", "--prompt", "continue"])
     hook(lab, monkeypatch, "boot-2")  # the fake `last` prints nothing
-    assert lab.calls("grove.log")[0]["stdin"] == "continue"
+    assert lab.prompt() == "continue"
 
 
 def loop(lab, clock, monkeypatch, n=3, gap=60):
@@ -181,7 +181,7 @@ def test_a_record_that_cannot_be_written_never_stops_a_resume(lab, clock, monkey
     boot.main(["arm", "--prompt", "go"])
     (lab.state / "boots.json").mkdir()  # a directory where the file should be
     hook(lab, monkeypatch, "boot-2")
-    assert lab.calls("grove.log")[0]["stdin"] == "go"
+    assert lab.prompt() == "go"
 
 
 def test_unarmed_boots_inside_the_window_are_not_a_loop(lab, clock, monkeypatch):

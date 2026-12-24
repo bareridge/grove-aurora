@@ -34,10 +34,13 @@ if a[:2] == ["api", "snapshot"] and has("snap.0.json"):
     n = int(open(os.path.join(d, "snap_n")).read()) if has("snap_n") else 0
     open(os.path.join(d, "snap_n"), "w").write(str(n + 1))
     k = n
+    if has("snap_enter.json") and has("enter_pressed"): sys.stdout.write(open(os.path.join(d, "snap_enter.json")).read()); sys.exit(0)
     if has("snap_typed.json") and has("pane.txt"): sys.stdout.write(open(os.path.join(d, "snap_typed.json")).read()); sys.exit(0)
     while k and not has("snap.%d.json" % k): k -= 1
     if has("restored_at") and n >= int(open(os.path.join(d, "restored_at")).read()): touch("restored")
     sys.stdout.write(open(os.path.join(d, "snap.%d.json" % k)).read()); sys.exit(0)
+if a[:2] == ["pane", "send-keys"]:
+    touch("enter_pressed"); sys.exit(0)
 if a[:2] == ["pane", "read"]:
     if has("pane_read_fail"): print("pane not found", file=sys.stderr); sys.exit(1)
     if has("pane.txt"): sys.stdout.write(open(os.path.join(d, "pane.txt")).read())
@@ -121,6 +124,10 @@ class Lab:
         lines = [f"reboot   system boot  6.8.0-aurora {time.strftime(fmt, time.localtime(now - a))}   still running" for a in ago]
         self.touch("last.txt", "\n".join(lines) + "\n\nwtmp begins\n")
 
+    def prompt(self) -> str:
+        """The prompt the agent was told to read: the private file holding the exact text of the last firing."""
+        return (self.state / "boot-prompt.txt").read_text(encoding="utf-8")
+
     def touch(self, name: str, text: str = "") -> None:
         (self.fake / name).write_text(text, encoding="utf-8")
 
@@ -156,6 +163,7 @@ def lab(tmp_path, monkeypatch) -> Lab:
     monkeypatch.delenv("GROVE_AURORA_GROVE", raising=False)
     monkeypatch.setenv("GROVE_DEV", str(lab.dev))
     monkeypatch.setenv("FAKE_DIR", str(lab.fake))
+    monkeypatch.delenv("HERDR_PANE_ID", raising=False)
     monkeypatch.chdir(lab.wt)
     # The fakes, never the real ones: a real systemctl, herdr or grove here would be a bug in the sandbox.
     for name in ("systemctl", "herdr", "grove"):

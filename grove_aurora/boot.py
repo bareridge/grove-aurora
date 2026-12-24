@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -267,6 +268,16 @@ def read_prompt(args) -> str:
     return text.strip()
 
 
+def own_session() -> str:
+    """The agent session of the herdr pane this runs in (the conversation being armed), or ''. Best effort."""
+    pane = os.environ.get("HERDR_PANE_ID")
+    snap = herdr_snapshot() if pane else None
+    for p in (snap or {}).get("panes", []):
+        if p.get("pane_id") == pane:
+            return str((p.get("agent_session") or {}).get("value") or "")
+    return ""
+
+
 def cmd_arm(args) -> int:
     loop = load_record()["crash_loop"]
     if loop:
@@ -297,6 +308,7 @@ def cmd_arm(args) -> int:
         "branch": _git(path, "symbolic-ref", "--short", "-q", "HEAD"),
         "agent": agent,
         "prompt": prompt,
+        "session": own_session(),
         "boot_id": boot_id(),
         "armed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
@@ -557,20 +569,22 @@ def prompt_file() -> Path:
     return home() / "boot-prompt.txt"
 
 
-def prompt_to_send(prompt: str, starting: bool) -> str:
-    """What grove open is given. A one-line prompt, and any prompt for an agent that is already there (grove
-    open types it in), as it is. For an agent still to be started, a multi-line or very long prompt is kept in
-    a private file and one line says to read it: grove open starts the agent with the prompt on its command
-    line, and refuses a multi-line argument for the target shell ("cannot be encoded safely")."""
-    if not starting or ("\n" not in prompt.strip() and len(prompt) <= 1000):
-        return prompt
+def write_prompt(prompt: str) -> Path:
+    """The full prompt, exactly, in a private file the agent is told to read."""
     path = prompt_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(prompt)
     os.chmod(path, 0o600)
-    return f"The machine rebooted and this session was restored. Read {path} and carry out what it says; it is the message armed before the reboot."
+    return path
+
+
+def typed_line(token: str, path: Path) -> str:
+    """What is typed: one line, never a multi-line paste (grove open refuses one as an agent argument, and an
+    agent may show one as a placeholder). The token is unique to this firing, so the screen shows whether
+    this firing's line is there, never an earlier boot's."""
+    return f"[{token}] The machine rebooted and this session was restored. Read {path} and carry out what it says: it is the message armed before the reboot."
 
 
 def _squash(text: str) -> str:
@@ -587,42 +601,87 @@ def screen_count(pane_id: str, marker: str) -> int | None:
     return _squash(r.stdout).count(marker) if r.returncode == 0 else None
 
 
-def marker_of(text: str) -> str:
-    return _squash(text)[:80]
+def press_enter(pane_id: str) -> bool:
+    try:
+        return subprocess.run(["herdr", "pane", "send-keys", pane_id, "Enter"], capture_output=True, timeout=20).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
-def baseline_count(state: dict, marker: str) -> int:
-    """The marker already on the agent's screen before grove open runs (an earlier boot armed the same prompt)."""
-    snap = herdr_snapshot()
-    if snap is None:
-        return 0
-    for p in target_agents(snap, state)[1]:
-        n = screen_count(p["pane_id"], marker)
-        if n:
-            return n
+AGENT_RANK = ["blocked", "working", "done", "idle", "unknown"]  # grove's: most needs-you first
+
+
+def pick_pane(snap: dict, state: dict) -> dict | None:
+    """The agent pane that belongs to the armed conversation: the one with the session recorded at arm, else
+    the way grove open chooses (of the armed kind, the one that least needs you)."""
+    agents = target_agents(snap, state)[1]
+    if state.get("agent"):
+        agents = [p for p in agents if p.get("agent") == state["agent"]] or agents
+    session = state.get("session")
+    if session:
+        mine = [p for p in agents if (p.get("agent_session") or {}).get("value") == session]
+        if mine:
+            return mine[0]
+    agents.sort(key=lambda p: AGENT_RANK.index(p.get("agent_status")) if p.get("agent_status") in AGENT_RANK else len(AGENT_RANK))
+    return agents[-1] if agents else None
+
+
+def completions(snap: dict, pane_id: str) -> int:
+    for a in snap.get("agents", []):
+        if a.get("pane_id") == pane_id:
+            return int(a.get("completion_seq") or 0)
     return 0
 
 
-def settle_unclear(state: dict, marker: str, before: int, deadline: float) -> str:
-    """After an error that leaves open whether the prompt was typed: look for the worktree's agent and read its
-    screen. "sent" when the prompt is on it more often than before grove open ran, "not_sent" when the agent is
-    up, idle and does not show it, "unknown" when that cannot be told (then the run fails and the prompt is not
-    tried again)."""
+def baseline(state: dict) -> int | None:
+    """How many turns the armed agent had finished before grove open runs (0: none there yet); None when herdr
+    cannot say, so that only "working" counts as evidence later."""
+    snap = herdr_snapshot()
+    if snap is None:
+        return None
+    pane = pick_pane(snap, state)
+    return completions(snap, pane["pane_id"]) if pane else 0
+
+
+def settle_unclear(state: dict, token: str, base: int | None, deadline: float) -> str:
+    """After an error that leaves open whether the line was typed and submitted: look at the armed agent.
+    "sent" only with evidence of submission: the token is on its screen and it is working, or has finished a
+    turn since. Token on the screen of an idle agent that has not answered (typed, not submitted): Enter once,
+    then look again. "not_sent": the agent is up and idle with no token, read twice a few seconds apart.
+    "unknown" for everything else, which the caller fails on, never retries."""
     stop = min(deadline, time.monotonic() + SETTLE_WAIT)
+    pressed, after, absent = False, 0, 0
     while True:
         snap = herdr_snapshot()
         if snap is None:
             return "unknown"
-        known = [p for p in target_agents(snap, state)[1] if p.get("agent_status") not in (None, "unknown")]
-        if known:
-            n = screen_count(known[0]["pane_id"], marker)
+        pane = pick_pane(snap, state)
+        status = pane.get("agent_status") if pane else None
+        if pane and status not in (None, "unknown"):
+            n = screen_count(pane["pane_id"], token)
             if n is None:
                 return "unknown"
-            if n > before:
-                return "sent"
-            if known[0].get("agent_status") in ("idle", "done"):
-                return "not_sent"  # up, idle, and the prompt is not on its screen
-            # working or blocked without the prompt shown: still starting, or busy: look again
+            answered = base is not None and completions(snap, pane["pane_id"]) > base
+            submitted = status == "working" or answered
+            if n:
+                absent = 0
+                if submitted:
+                    return "sent"
+                if status in ("idle", "done"):
+                    if not pressed:
+                        if not press_enter(pane["pane_id"]):
+                            return "unknown"
+                        pressed = True
+                    else:
+                        after += 1
+                        if after >= 3:
+                            return "unknown"
+            elif status in ("idle", "done") and not answered:
+                absent += 1
+                if absent >= 2:
+                    return "not_sent"
+            else:
+                absent = 0
         if time.monotonic() >= stop:
             return "unknown"
         time.sleep(POLL)
@@ -630,18 +689,18 @@ def settle_unclear(state: dict, marker: str, before: int, deadline: float) -> st
 
 def deliver(state: dict, deadline: float) -> tuple[bool, str]:
     """grove open <repo> <folder> --prompt-file -: restores the worktree's workspace (starting its agent with
-    the prompt as its first message) or types the prompt into the idle agent already there. grove open
-    works from inside herdr only, which a login hook is not: HERDR_ENV=1 says herdr is up, as it now is.
-    Retried only while the prompt was certainly not sent: grove's own refusals that come before any typing,
-    and an unclear error only once the agent's screen shows the prompt is not there."""
+    the line as its first message) or types the line into the idle agent already there. grove open works from
+    inside herdr only, which a login hook is not: HERDR_ENV=1 says herdr is up, as it now is. The line is a
+    token and a pointer to the private file that holds the prompt. Retried only while the line was certainly
+    not sent: grove's own refusals that come before any typing, and an unclear error only once the agent
+    shows it was not typed. An unclear error that is not settled is a failure."""
     cmd = [grove_cmd(), "open", state["repo"], state["folder"], "--no-focus", "--prompt-file", "-"]
     if state.get("agent"):
         cmd += ["--agent", state["agent"]]
     env = {**os.environ, "HERDR_ENV": "1"}
-    snap = herdr_snapshot()  # only a herdr that says there is no agent yet means grove open will start one
-    text = prompt_to_send(state["prompt"], snap is not None and not target_agents(snap, state)[1])
-    marker = marker_of(text)
-    before = baseline_count(state, marker)
+    token = "resume-" + secrets.token_hex(3)
+    text = typed_line(token, write_prompt(state["prompt"]))
+    base = baseline(state)
     why = "grove open did not run"
     unclear = 0
     while True:
@@ -652,10 +711,8 @@ def deliver(state: dict, deadline: float) -> tuple[bool, str]:
         try:
             r = subprocess.run([*cmd, "--wait", str(wait)], input=text, capture_output=True, text=True, env=env, timeout=wait + 60)
         except subprocess.TimeoutExpired:
-            why, err = "grove open did not finish", ""
-            verdict = settle_unclear(state, marker, before, deadline)
-            if verdict == "sent":
-                return True, "grove open did not finish, but the prompt is on the agent's screen"
+            if settle_unclear(state, token, base, deadline) == "sent":
+                return True, "grove open did not finish, but the agent has the prompt line and is working"
             return False, "grove open did not finish; the prompt may have been sent, so it is not tried again"
         except OSError as e:
             return False, f"grove open could not run: {e}"
@@ -668,12 +725,12 @@ def deliver(state: dict, deadline: float) -> tuple[bool, str]:
             continue
         if not UNCLEAR.search(err):
             return False, why
-        verdict = settle_unclear(state, marker, before, deadline)
+        verdict = settle_unclear(state, token, base, deadline)
         if verdict == "sent":
-            return True, f"grove open said \"{why}\", but the prompt is on the agent's screen"
+            return True, f'grove open said "{why}", but the agent has the prompt line and is working'
         unclear += 1
         if verdict != "not_sent" or unclear >= UNCLEAR_TRIES:
-            return False, why
+            return False, f"{why} (it could not be told whether the prompt was typed: not tried again)" if verdict != "not_sent" else why
         time.sleep(min(POLL, max(0.0, deadline - time.monotonic())))
 
 
@@ -734,7 +791,7 @@ def _conclude(state: dict, found: dict, result: str, detail: str, sent: bool) ->
             log(f"could not write the result: {e}")
         _plan_hook(state, found, sent)
         if result == "failed" and not state.get("plan_step") and not found.get("loop"):  # a plan step, and a crash loop, tell the owner themselves
-            notify("Boot resume failed", f"{state.get('repo', '')}/{state.get('folder', '')}: {detail or 'the resume failed'}. Nothing is armed; the agent was not given its prompt.")
+            notify("Boot resume failed", f"{state.get('repo', '')}/{state.get('folder', '')}: {detail or 'the resume failed'}. Nothing is armed; the agent may not have been given its prompt.")
     finally:
         for n, h in held.items():
             signal.signal(n, h)
