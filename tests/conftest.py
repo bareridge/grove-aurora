@@ -35,6 +35,11 @@ if a[:2] == ["api", "snapshot"] and has("snap.0.json"):
     open(os.path.join(d, "snap_n"), "w").write(str(n + 1))
     k = n
     if has("snap_enter.json") and has("enter_pressed"): sys.stdout.write(open(os.path.join(d, "snap_enter.json")).read()); sys.exit(0)
+    if has("snap_typed.0.json") and has("pane.txt"):  # a sequence once the line is typed, the last one stays
+        t = int(open(os.path.join(d, "typed_n")).read()) if has("typed_n") else 0
+        open(os.path.join(d, "typed_n"), "w").write(str(t + 1))
+        while t and not has("snap_typed.%d.json" % t): t -= 1
+        sys.stdout.write(open(os.path.join(d, "snap_typed.%d.json" % t)).read()); sys.exit(0)
     if has("snap_typed.json") and has("pane.txt"): sys.stdout.write(open(os.path.join(d, "snap_typed.json")).read()); sys.exit(0)
     while k and not has("snap.%d.json" % k): k -= 1
     if has("restored_at") and n >= int(open(os.path.join(d, "restored_at")).read()): touch("restored")

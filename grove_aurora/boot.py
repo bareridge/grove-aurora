@@ -580,10 +580,15 @@ def write_prompt(prompt: str) -> Path:
     return path
 
 
-def typed_line(token: str, path: Path) -> str:
+def typed_line(token: str, path: Path, prompt: str) -> str:
     """What is typed: one line, never a multi-line paste (grove open refuses one as an agent argument, and an
     agent may show one as a placeholder). The token is unique to this firing, so the screen shows whether
-    this firing's line is there, never an earlier boot's."""
+    this firing's line is there, never an earlier boot's. A short one-line prompt is typed in full after the
+    token: an agent that asks before reading a file outside its worktree (tried with claude in its default
+    permission mode) would stop at a pointer. Anything else points at the private file."""
+    one = prompt.strip()
+    if "\n" not in one and len(one) <= 500:
+        return f"[{token}] {one}"
     return f"[{token}] The machine rebooted and this session was restored. Read {path} and carry out what it says: it is the message armed before the reboot."
 
 
@@ -626,64 +631,57 @@ def pick_pane(snap: dict, state: dict) -> dict | None:
     return agents[-1] if agents else None
 
 
-def completions(snap: dict, pane_id: str) -> int:
-    for a in snap.get("agents", []):
-        if a.get("pane_id") == pane_id:
-            return int(a.get("completion_seq") or 0)
-    return 0
-
-
-def baseline(state: dict) -> int | None:
-    """How many turns the armed agent had finished before grove open runs (0: none there yet); None when herdr
-    cannot say, so that only "working" counts as evidence later."""
+def busy_now(state: dict) -> bool | None:
+    """Whether the armed agent is working before grove open runs (a line typed then waits behind its turn);
+    None when herdr cannot say."""
     snap = herdr_snapshot()
     if snap is None:
         return None
     pane = pick_pane(snap, state)
-    return completions(snap, pane["pane_id"]) if pane else 0
+    return bool(pane and pane.get("agent_status") == "working")
 
 
-def settle_unclear(state: dict, token: str, base: int | None, deadline: float) -> str:
+def settle_unclear(state: dict, token: str, busy_before: bool | None, deadline: float) -> tuple[str, str]:
     """After an error that leaves open whether the line was typed and submitted: look at the armed agent.
-    "sent" only with evidence of submission: the token is on its screen and it is working, or has finished a
-    turn since. Token on the screen of an idle agent that has not answered (typed, not submitted): Enter once,
-    then look again. "not_sent": the agent is up and idle with no token, read twice a few seconds apart.
-    "unknown" for everything else, which the caller fails on, never retries."""
+    ("sent", what was seen) only when the token is on its screen and it is working, seen now, after the send:
+    an agent that was already working on something else counts once it has been seen idle. Token on the screen
+    of an idle agent (given a few polls, so a fast start is not missed): Enter once, then look again.
+    ("not_sent", ...): the agent is up and idle without the token on two reads. Everything else is
+    ("unknown", why), which the caller fails on and never retries."""
     stop = min(deadline, time.monotonic() + SETTLE_WAIT)
-    pressed, after, absent = False, 0, 0
+    idle_seen, idle_polls, pressed, after, absent = False, 0, False, 0, 0
     while True:
         snap = herdr_snapshot()
         if snap is None:
-            return "unknown"
+            return "unknown", "herdr's snapshot cannot be read"
         pane = pick_pane(snap, state)
         status = pane.get("agent_status") if pane else None
         if pane and status not in (None, "unknown"):
             n = screen_count(pane["pane_id"], token)
             if n is None:
-                return "unknown"
-            answered = base is not None and completions(snap, pane["pane_id"]) > base
-            submitted = status == "working" or answered
-            if n:
-                absent = 0
-                if submitted:
-                    return "sent"
-                if status in ("idle", "done"):
-                    if not pressed:
-                        if not press_enter(pane["pane_id"]):
-                            return "unknown"
-                        pressed = True
-                    else:
-                        after += 1
-                        if after >= 3:
-                            return "unknown"
-            elif status in ("idle", "done") and not answered:
+                return "unknown", "the agent's screen cannot be read"
+            idle = status in ("idle", "done")
+            idle_seen = idle_seen or idle
+            if n and status == "working" and (busy_before is False or idle_seen):
+                return "sent", "the token is on the agent's screen and the agent is working"
+            if n and idle:
+                idle_polls += 1
+                if pressed:
+                    after += 1
+                    if after >= 3:
+                        return "unknown", "the token is in an idle agent's input and Enter did not submit it"
+                elif idle_polls >= 2:
+                    if not press_enter(pane["pane_id"]):
+                        return "unknown", "the token is in an idle agent's input and Enter could not be pressed"
+                    pressed = True
+            elif not n and idle:
                 absent += 1
                 if absent >= 2:
-                    return "not_sent"
+                    return "not_sent", "the agent is idle and the token is not on its screen"
             else:
                 absent = 0
         if time.monotonic() >= stop:
-            return "unknown"
+            return "unknown", "the agent never showed the token with the agent working"
         time.sleep(POLL)
 
 
@@ -699,8 +697,8 @@ def deliver(state: dict, deadline: float) -> tuple[bool, str]:
         cmd += ["--agent", state["agent"]]
     env = {**os.environ, "HERDR_ENV": "1"}
     token = "resume-" + secrets.token_hex(3)
-    text = typed_line(token, write_prompt(state["prompt"]))
-    base = baseline(state)
+    text = typed_line(token, write_prompt(state["prompt"]), state["prompt"])
+    busy_before = busy_now(state)
     why = "grove open did not run"
     unclear = 0
     while True:
@@ -711,13 +709,14 @@ def deliver(state: dict, deadline: float) -> tuple[bool, str]:
         try:
             r = subprocess.run([*cmd, "--wait", str(wait)], input=text, capture_output=True, text=True, env=env, timeout=wait + 60)
         except subprocess.TimeoutExpired:
-            if settle_unclear(state, token, base, deadline) == "sent":
-                return True, "grove open did not finish, but the agent has the prompt line and is working"
+            verdict, seen = settle_unclear(state, token, busy_before, deadline)
+            if verdict == "sent":
+                return True, f"grove open did not finish, but {seen}"
             return False, "grove open did not finish; the prompt may have been sent, so it is not tried again"
         except OSError as e:
             return False, f"grove open could not run: {e}"
         if r.returncode == 0:
-            return True, (r.stdout.strip().splitlines() or [""])[-1]
+            return True, "grove open reported: " + (r.stdout.strip().splitlines() or ["done"])[-1]
         err = r.stderr.strip()
         why = (err.splitlines() or [f"exit {r.returncode}"])[-1]
         if NOT_SENT.search(err):
@@ -725,12 +724,12 @@ def deliver(state: dict, deadline: float) -> tuple[bool, str]:
             continue
         if not UNCLEAR.search(err):
             return False, why
-        verdict = settle_unclear(state, token, base, deadline)
+        verdict, seen = settle_unclear(state, token, busy_before, deadline)
         if verdict == "sent":
-            return True, f'grove open said "{why}", but the agent has the prompt line and is working'
+            return True, f'grove open said "{why}", but {seen}'
         unclear += 1
         if verdict != "not_sent" or unclear >= UNCLEAR_TRIES:
-            return False, f"{why} (it could not be told whether the prompt was typed: not tried again)" if verdict != "not_sent" else why
+            return False, f"{why} ({seen}; not tried again)" if verdict != "not_sent" else why
         time.sleep(min(POLL, max(0.0, deadline - time.monotonic())))
 
 

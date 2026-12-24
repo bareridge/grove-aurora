@@ -132,7 +132,7 @@ def test_run_after_a_reboot_restores_and_delivers_once(lab, clock, monkeypatch):
     assert call["argv"][:3] == ["open", "proj", "GH-1-Thing"]
     assert "--no-focus" in call["argv"] and call["argv"][call["argv"].index("--agent") + 1] == "claude"
     assert call["argv"][call["argv"].index("--prompt-file") + 1] == "-"
-    assert lab.prompt() == "verify the module loads" and str(lab.state / "boot-prompt.txt") in call["stdin"] and call["herdr_env"] == "1" and call["server_up"]
+    assert lab.prompt() == "verify the module loads" and call["stdin"].endswith("] verify the module loads") and call["herdr_env"] == "1" and call["server_up"]
     # disarmed before it did anything
     assert call["armed_file_present"] is False and not (lab.state / "boot.json").exists()
     last = json.loads((lab.state / "boot.fired.json").read_text(encoding="utf-8"))
@@ -445,9 +445,49 @@ def test_what_is_typed_is_one_line_with_a_token_and_the_agent_gets_the_exact_pro
     assert go(lab, monkeypatch, "--prompt", prompt) == 0
     (call,) = lab.calls("grove.log")
     path = lab.state / "boot-prompt.txt"
-    assert call["stdin"].count("\n") <= 1 and str(path) in call["stdin"] and call["stdin"].startswith("[resume-")
+    assert call["stdin"].count("\n") <= 1 and str(path) in call["stdin"] and call["stdin"].startswith("[resume-") and "line two" not in call["stdin"]
     assert path.read_text(encoding="utf-8") == prompt and stat.S_IMODE(path.stat().st_mode) == 0o600
     assert (lab.state / "boot.fired.json").exists()
+
+
+def test_a_short_one_line_prompt_is_typed_in_full_so_no_file_read_is_needed(lab, clock, monkeypatch):
+    assert go(lab, monkeypatch, "--prompt", "reply with OK") == 0
+    assert lab.calls("grove.log")[0]["stdin"].endswith("] reply with OK") and str(lab.state) not in lab.calls("grove.log")[0]["stdin"]
+    assert lab.prompt() == "reply with OK"
+
+
+def test_success_says_what_was_seen(lab, clock, monkeypatch):
+    typed_then_error(lab, "working")
+    assert go(lab, monkeypatch, "--prompt", "x") == 0
+    assert "the token is on the agent's screen and the agent is working" in fired(lab)["detail"]
+
+
+def test_working_before_the_send_is_not_proof(lab, clock, monkeypatch):
+    # the agent was busy with something else: token on screen and "working" is just the line waiting behind it
+    snap(lab, 0, status="working")
+    lab.touch("snap_typed.json", shown(lab, "working"))
+    lab.touch("seq", "grove.HerdrError: pane wFH:p1 not found|typed\nok\n")
+    assert go(lab, monkeypatch, "--prompt", "x") == 1
+    assert len(lab.calls("grove.log")) == 1 and no_ok_mark(lab)
+
+
+def test_a_busy_agent_that_goes_idle_with_the_line_in_its_input_gets_one_enter(lab, clock, monkeypatch):
+    snap(lab, 0, status="working")
+    lab.touch("snap_typed.0.json", shown(lab, "working"))
+    lab.touch("snap_typed.1.json", shown(lab, "idle"))
+    lab.touch("snap_enter.json", shown(lab, "working"))
+    lab.touch("seq", "grove.HerdrError: pane wFH:p1 not found|typed\nok\n")
+    assert go(lab, monkeypatch, "--prompt", "x") == 0
+    assert len([c for c in lab.calls("herdr.log") if c.startswith("pane send-keys")]) == 1 and len(lab.calls("grove.log")) == 1
+
+
+def test_a_fast_start_is_waited_for_before_any_enter(lab, clock, monkeypatch):
+    snap(lab, 0)
+    lab.touch("snap_typed.0.json", shown(lab, "idle"))  # not yet working on the first look
+    lab.touch("snap_typed.1.json", shown(lab, "working"))
+    lab.touch("seq", "grove.HerdrError: pane wFH:p1 not found|typed\nok\n")
+    assert go(lab, monkeypatch, "--prompt", "x") == 0
+    assert not [c for c in lab.calls("herdr.log") if c.startswith("pane send-keys")]
 
 
 def test_every_firing_has_its_own_token(lab, clock, monkeypatch):
