@@ -10,6 +10,8 @@ import argparse
 import json
 import os
 import re
+import secrets
+import shutil
 import signal
 import socket
 import subprocess
@@ -266,6 +268,16 @@ def read_prompt(args) -> str:
     return text.strip()
 
 
+def own_session() -> str:
+    """The agent session of the herdr pane this runs in (the conversation being armed), or ''. Best effort."""
+    pane = os.environ.get("HERDR_PANE_ID")
+    snap = herdr_snapshot() if pane else None
+    for p in (snap or {}).get("panes", []):
+        if p.get("pane_id") == pane:
+            return str((p.get("agent_session") or {}).get("value") or "")
+    return ""
+
+
 def cmd_arm(args) -> int:
     loop = load_record()["crash_loop"]
     if loop:
@@ -296,6 +308,7 @@ def cmd_arm(args) -> int:
         "branch": _git(path, "symbolic-ref", "--short", "-q", "HEAD"),
         "agent": agent,
         "prompt": prompt,
+        "session": own_session(),
         "boot_id": boot_id(),
         "armed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
@@ -432,11 +445,83 @@ def herdr_up() -> bool:
     return r.returncode == 0 and re.search(r"status:\s*running", r.stdout) is not None
 
 
+HERDR_UNIT = "grove-herdr-server"
+
+
 def start_herdr() -> None:
-    """herdr's headless server, detached so it outlives this run (grove open then restores the workspace in it)."""
+    """herdr's headless server, detached so it outlives this run (grove open then restores the workspace in it).
+    Under systemd it is started as a transient user unit of its own, so the server and every agent in it live
+    outside grove-aurora-boot.service's cgroup: stopping, restarting or reinstalling that unit cannot take them
+    with it. Without systemd-run (or when it refuses) it is a detached child, as before."""
     home().mkdir(parents=True, exist_ok=True)
-    with open(home() / "herdr-server.log", "ab") as out:
+    log_path = home() / "herdr-server.log"
+    exe = shutil.which("systemd-run")
+    if exe:
+        try:
+            r = subprocess.run([exe, "--user", "--quiet", "--collect", f"--unit={HERDR_UNIT}", "--description=herdr server (started by grove boot)",
+                                f"--setenv=PATH={os.environ.get('PATH', '')}", f"--property=StandardOutput=append:{log_path}",
+                                f"--property=StandardError=append:{log_path}", "--", "herdr", "server"],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+            if r.returncode == 0:
+                log(f"herdr server started as {HERDR_UNIT}.service, outside the boot unit's cgroup")
+                return
+            log(f"systemd-run could not start herdr ({(r.stderr.strip().splitlines() or [r.returncode])[-1]}): starting it as a child instead")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log(f"systemd-run could not start herdr ({e}): starting it as a child instead")
+    with open(log_path, "ab") as out:
         subprocess.Popen(["herdr", "server"], stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+
+
+# --- herdr restoring its panes -------------------------------------------------------------
+
+SETTLE = 3  # polls in a row with nothing changed: herdr has finished restoring
+SETTLE_ABSENT = 5  # ... when the worktree's workspace is not there at all (a late one must not be started twice)
+RESTORE_WAIT = 180  # at most this long, in all, for herdr to finish restoring
+
+
+def herdr_snapshot() -> dict | None:
+    """herdr's live snapshot (read-only), or None when it cannot be read."""
+    try:
+        r = subprocess.run(["herdr", "api", "snapshot"], capture_output=True, text=True, timeout=20)
+        snap = json.loads(r.stdout)["result"]["snapshot"] if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        return None
+    return snap if isinstance(snap, dict) else None
+
+
+def target_agents(snap: dict, state: dict) -> tuple[bool, list[dict]]:
+    """(the worktree's herdr workspace exists, its panes that run an agent)."""
+    label = f"{state['folder']} ({state['repo']})"
+    ids = {w.get("workspace_id") for w in snap.get("workspaces", []) if w.get("label") == label}
+    return bool(ids), [p for p in snap.get("panes", []) if p.get("workspace_id") in ids and p.get("agent")]
+
+
+def wait_restored(state: dict, deadline: float) -> None:
+    """herdr answers before it has restored its panes: grove open then fails on a pane that is not there yet,
+    or starts a second agent next to the one about to appear. Wait until the worktree's workspace has an agent
+    whose state is known, or herdr's snapshot has stopped changing (nothing more is coming). Reading the
+    snapshot sends nothing. A herdr that cannot give one is not waited for (as before)."""
+    stop = min(deadline, time.monotonic() + RESTORE_WAIT)
+    last, same = None, 0
+    while True:
+        snap = herdr_snapshot()
+        if snap is None:
+            log("herdr's snapshot cannot be read: not waiting for its restore")
+            return
+        exists, agents = target_agents(snap, state)
+        if any(p.get("agent_status") not in (None, "unknown") for p in agents):
+            log("herdr has restored the worktree's agent")
+            return
+        view = json.dumps([snap.get("workspaces"), snap.get("panes")], sort_keys=True, default=str)
+        same = same + 1 if view == last else 0
+        last = view
+        if snap.get("workspaces") and same >= (SETTLE if exists else SETTLE_ABSENT):
+            log("herdr's restore has settled" + ("" if exists else ": the worktree has no workspace to restore"))
+            return
+        if time.monotonic() >= stop:
+            log("herdr's restore did not settle in time: going on")
+            return
+        time.sleep(POLL)
 
 
 def consume() -> dict | None:
@@ -472,33 +557,188 @@ def finish(state: dict, result: str, detail: str = "") -> None:
 NOT_SENT = re.compile(r"nothing was sent|could not say what runs|No agent in ", re.I)
 
 
+# Errors that come from grove open or herdr and leave open whether the prompt was typed ("pane ... not found"
+# comes from sending text OR from pressing Enter after it; a start that "timed out" may still have started the
+# agent with the prompt). Never retried blindly: the agent's own screen is read first (settle_unclear).
+UNCLEAR = re.compile(r"HerdrError|herdr:|timed out|would not open|not found|encoded safely", re.I)
+UNCLEAR_TRIES = 3
+SETTLE_WAIT = 90  # seconds to look for the agent after an unclear error
+
+
+def prompt_file() -> Path:
+    return home() / "boot-prompt.txt"
+
+
+def write_prompt(prompt: str) -> Path:
+    """The full prompt, exactly, in a private file the agent is told to read."""
+    path = prompt_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(prompt)
+    os.chmod(path, 0o600)
+    return path
+
+
+def typed_line(token: str, path: Path, prompt: str) -> str:
+    """What is typed: one line, never a multi-line paste (grove open refuses one as an agent argument, and an
+    agent may show one as a placeholder). The token is unique to this firing, so the screen shows whether
+    this firing's line is there, never an earlier boot's. A short one-line prompt is typed in full after the
+    token: an agent that asks before reading a file outside its worktree (tried with claude in its default
+    permission mode) would stop at a pointer. Anything else points at the private file."""
+    one = prompt.strip()
+    if "\n" not in one and len(one) <= 500:
+        return f"[{token}] {one}"
+    return f"[{token}] The machine rebooted and this session was restored. Read {path} and carry out what it says: it is the message armed before the reboot."
+
+
+def _squash(text: str) -> str:
+    return " ".join(text.split())
+
+
+def screen_count(pane_id: str, marker: str) -> int | None:
+    """How many times marker is on the pane's recent screen and scrollback; None when it cannot be read."""
+    try:
+        r = subprocess.run(["herdr", "pane", "read", pane_id, "--source", "recent-unwrapped", "--lines", "800"],
+                           capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return _squash(r.stdout).count(marker) if r.returncode == 0 else None
+
+
+def press_enter(pane_id: str) -> bool:
+    try:
+        return subprocess.run(["herdr", "pane", "send-keys", pane_id, "Enter"], capture_output=True, timeout=20).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+AGENT_RANK = ["blocked", "working", "done", "idle", "unknown"]  # grove's: most needs-you first
+
+
+def pick_pane(snap: dict, state: dict) -> dict | None:
+    """The agent pane that belongs to the armed conversation: the one with the session recorded at arm, else
+    the way grove open chooses (of the armed kind, the one that least needs you)."""
+    agents = target_agents(snap, state)[1]
+    if state.get("agent"):
+        agents = [p for p in agents if p.get("agent") == state["agent"]] or agents
+    session = state.get("session")
+    if session:
+        mine = [p for p in agents if (p.get("agent_session") or {}).get("value") == session]
+        if mine:
+            return mine[0]
+    agents.sort(key=lambda p: AGENT_RANK.index(p.get("agent_status")) if p.get("agent_status") in AGENT_RANK else len(AGENT_RANK))
+    return agents[-1] if agents else None
+
+
+def busy_now(state: dict) -> bool | None:
+    """Whether the armed agent is working before grove open runs (a line typed then waits behind its turn);
+    None when herdr cannot say."""
+    snap = herdr_snapshot()
+    if snap is None:
+        return None
+    pane = pick_pane(snap, state)
+    return bool(pane and pane.get("agent_status") == "working")
+
+
+def settle_unclear(state: dict, token: str, busy_before: bool | None, deadline: float) -> tuple[str, str]:
+    """After an error that leaves open whether the line was typed and submitted: look at the armed agent.
+    ("sent", what was seen) only when the token is on its screen and it is working, seen now, after the send:
+    an agent that was already working on something else counts once it has been seen idle. Token on the screen
+    of an idle agent (given a few polls, so a fast start is not missed): Enter once, then look again.
+    ("not_sent", ...): only when nothing in this call hinted at the line: the agent was idle before the send, is
+    idle without the token on two reads, and the token was never seen, no Enter pressed, no turn started.
+    Everything else is
+    ("unknown", why), which the caller fails on and never retries."""
+    stop = min(deadline, time.monotonic() + SETTLE_WAIT)
+    idle_seen, idle_polls, pressed, after, absent = False, 0, False, 0, 0
+    seen = worked = False  # any hint in this call that the line was typed: the token on a screen, a turn started
+    while True:
+        snap = herdr_snapshot()
+        if snap is None:
+            return "unknown", "herdr's snapshot cannot be read"
+        pane = pick_pane(snap, state)
+        status = pane.get("agent_status") if pane else None
+        if pane and status not in (None, "unknown"):
+            n = screen_count(pane["pane_id"], token)
+            if n is None:
+                return "unknown", "the agent's screen cannot be read"
+            idle = status in ("idle", "done")
+            idle_seen = idle_seen or idle
+            seen = seen or n > 0
+            worked = worked or (status == "working" and busy_before is False)
+            if n and status == "working" and (busy_before is False or idle_seen):
+                return "sent", "the token is on the agent's screen and the agent is working"
+            if n and idle:
+                idle_polls += 1
+                if pressed:
+                    after += 1
+                    if after >= 3:
+                        return "unknown", "the token is in an idle agent's input and Enter did not submit it"
+                elif idle_polls >= 2:
+                    if not press_enter(pane["pane_id"]):
+                        return "unknown", "the token is in an idle agent's input and Enter could not be pressed"
+                    pressed = True
+            elif not n and idle:
+                absent += 1
+                if absent >= 2:
+                    if busy_before is not False:
+                        return "unknown", "the agent was busy (or not known to be idle) before the send, and the token never showed"
+                    if seen or pressed or worked:
+                        return "unknown", "the token or a turn was seen earlier, now the token is gone: it may have been typed"
+                    return "not_sent", "the agent was idle before the send, is idle now, and the token was never on its screen"
+            else:
+                absent = 0
+        if time.monotonic() >= stop:
+            return "unknown", "the agent never showed the token with the agent working"
+        time.sleep(POLL)
+
+
 def deliver(state: dict, deadline: float) -> tuple[bool, str]:
     """grove open <repo> <folder> --prompt-file -: restores the worktree's workspace (starting its agent with
-    the prompt as its first message) or types the prompt into the idle agent already there. grove open
-    works from inside herdr only, which a login hook is not: HERDR_ENV=1 says herdr is up, as it now is.
-    Retried only while the prompt was certainly not sent."""
+    the line as its first message) or types the line into the idle agent already there. grove open works from
+    inside herdr only, which a login hook is not: HERDR_ENV=1 says herdr is up, as it now is. The line is a
+    token and a pointer to the private file that holds the prompt. Retried only while the line was certainly
+    not sent: grove's own refusals that come before any typing, and an unclear error only once the agent
+    shows it was not typed. An unclear error that is not settled is a failure."""
     cmd = [grove_cmd(), "open", state["repo"], state["folder"], "--no-focus", "--prompt-file", "-"]
     if state.get("agent"):
         cmd += ["--agent", state["agent"]]
     env = {**os.environ, "HERDR_ENV": "1"}
+    token = "resume-" + secrets.token_hex(3)
+    text = typed_line(token, write_prompt(state["prompt"]), state["prompt"])
+    busy_before = busy_now(state)
     why = "grove open did not run"
+    unclear = 0
     while True:
         left = deadline - time.monotonic()
         if left <= 0:
             return False, f"gave up: {why}"
         wait = int(min(left, 300))
         try:
-            r = subprocess.run([*cmd, "--wait", str(wait)], input=state["prompt"], capture_output=True, text=True, env=env, timeout=wait + 60)
+            r = subprocess.run([*cmd, "--wait", str(wait)], input=text, capture_output=True, text=True, env=env, timeout=wait + 60)
         except subprocess.TimeoutExpired:
+            verdict, seen = settle_unclear(state, token, busy_before, deadline)
+            if verdict == "sent":
+                return True, f"grove open did not finish, but {seen}"
             return False, "grove open did not finish; the prompt may have been sent, so it is not tried again"
         except OSError as e:
             return False, f"grove open could not run: {e}"
         if r.returncode == 0:
-            return True, (r.stdout.strip().splitlines() or [""])[-1]
+            return True, "grove open reported: " + (r.stdout.strip().splitlines() or ["done"])[-1]
         err = r.stderr.strip()
         why = (err.splitlines() or [f"exit {r.returncode}"])[-1]
-        if not NOT_SENT.search(err):
+        if NOT_SENT.search(err):
+            time.sleep(min(POLL, max(0.0, deadline - time.monotonic())))
+            continue
+        if not UNCLEAR.search(err):
             return False, why
+        verdict, seen = settle_unclear(state, token, busy_before, deadline)
+        if verdict == "sent":
+            return True, f'grove open said "{why}", but {seen}'
+        unclear += 1
+        if verdict != "not_sent" or unclear >= UNCLEAR_TRIES:
+            return False, f"{why} ({seen}; not tried again)" if verdict != "not_sent" else why
         time.sleep(min(POLL, max(0.0, deadline - time.monotonic())))
 
 
@@ -558,6 +798,8 @@ def _conclude(state: dict, found: dict, result: str, detail: str, sent: bool) ->
         except Exception as e:
             log(f"could not write the result: {e}")
         _plan_hook(state, found, sent)
+        if result == "failed" and not state.get("plan_step") and not found.get("loop"):  # a plan step, and a crash loop, tell the owner themselves
+            notify("Boot resume failed", f"{state.get('repo', '')}/{state.get('folder', '')}: {detail or 'the resume failed'}. Nothing is armed; the agent may not have been given its prompt.")
     finally:
         for n, h in held.items():
             signal.signal(n, h)
@@ -600,6 +842,7 @@ def _run(args) -> int:
                 start_herdr()
                 started = True
             time.sleep(POLL)
+        wait_restored(state, deadline)
         sent, detail = deliver(state, deadline)
         result = "delivered" if sent else "failed"
     except SystemExit as e:
