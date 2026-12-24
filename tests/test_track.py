@@ -107,7 +107,8 @@ def test_a_crash_loop_is_recorded_notified_and_refuses_arm(lab, clock, monkeypat
         if lab.calls("notify.log"):
             break
         time.sleep(0.1)
-    assert len(lab.calls("notify.log")) == 1 and "crash loop" in lab.calls("notify.log")[0].lower()
+    loops = [n for n in lab.calls("notify.log") if "crash loop" in n.lower()]  # (a failed resume now tells the owner too, GH-17)
+    assert len(loops) == 1
     capsys.readouterr()
     assert boot.main(["arm", "--prompt", "x"]) == 1
     assert "crash loop" in capsys.readouterr().err
@@ -117,7 +118,7 @@ def test_a_crash_loop_is_recorded_notified_and_refuses_arm(lab, clock, monkeypat
     # later boots do not notify again
     reboot(monkeypatch, "c9")
     boot.main(RUN)
-    assert len(lab.calls("notify.log")) == 1
+    assert len([n for n in lab.calls("notify.log") if "crash loop" in n.lower()]) == 1
 
 
 def test_clear_lets_arm_work_and_old_boots_do_not_retrip_it(lab, clock, monkeypatch):

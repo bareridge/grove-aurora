@@ -29,6 +29,19 @@ if a[:2] == ["status", "server"]:
     print("status: not running"); sys.exit(1)
 if a[:1] == ["server"]:
     touch("server_started"); sys.exit(0)
+if a[:2] == ["api", "snapshot"] and has("snap.0.json"):
+    # snap.<n>.json: the n-th call's snapshot (the last one stays once the calls pass it); "restored" appears with snap.<restored_at>
+    n = int(open(os.path.join(d, "snap_n")).read()) if has("snap_n") else 0
+    open(os.path.join(d, "snap_n"), "w").write(str(n + 1))
+    k = n
+    if has("snap_typed.json") and has("pane.txt"): sys.stdout.write(open(os.path.join(d, "snap_typed.json")).read()); sys.exit(0)
+    while k and not has("snap.%d.json" % k): k -= 1
+    if has("restored_at") and n >= int(open(os.path.join(d, "restored_at")).read()): touch("restored")
+    sys.stdout.write(open(os.path.join(d, "snap.%d.json" % k)).read()); sys.exit(0)
+if a[:2] == ["pane", "read"]:
+    if has("pane_read_fail"): print("pane not found", file=sys.stderr); sys.exit(1)
+    if has("pane.txt"): sys.stdout.write(open(os.path.join(d, "pane.txt")).read())
+    sys.exit(0)
 sys.exit(64)
 """
 
@@ -39,7 +52,20 @@ def has(n): return os.path.exists(os.path.join(d, n))
 rec = {{"argv": sys.argv[1:], "herdr_env": os.environ.get("HERDR_ENV"), "stdin": sys.stdin.read(),
        "armed_file_present": os.path.exists(os.environ["GROVE_AURORA_HOME"] + "/boot.json"),
        "server_up": has("server_up")}}
+if sys.argv[1:2] == ["notify"]:
+    open(os.path.join(d, "notify.log"), "a").write(" ".join(sys.argv[2:]) + "\\n"); sys.exit(0)
 with open(os.path.join(d, "grove.log"), "a") as f: f.write(json.dumps(rec) + "\\n")
+if has("seq"):  # one line per call: "ok", or an error message ("|typed": the prompt reached the pane before it failed)
+    lines = open(os.path.join(d, "seq")).read().splitlines()
+    if lines:
+        first = lines.pop(0)
+        open(os.path.join(d, "seq"), "w").write("\\n".join(lines))
+        if first != "ok":
+            msg, _, how = first.partition("|")
+            if how == "typed": open(os.path.join(d, "pane.txt"), "a").write(rec["stdin"] + "\\n")
+            print(msg, file=sys.stderr); sys.exit(1)
+if has("restored_needed") and not has("restored"):
+    print("grove.HerdrError: pane wFH:p1 not found", file=sys.stderr); sys.exit(1)
 if not rec["server_up"]:
     print("herdr is not running", file=sys.stderr); sys.exit(1)
 if has("fail_msg"):

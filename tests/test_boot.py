@@ -291,3 +291,150 @@ def test_a_sigterm_leaves_a_result(lab, clock, monkeypatch):
     last = json.loads((lab.state / "boot.fired.json").read_text())
     assert last["result"] == "failed" and "stopped (signal 15)" in last["detail"]
     assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL  # the handler is put back
+
+
+# --- GH-17: herdr answers before it has restored its panes -----------------------------------
+
+LABEL = "GH-1-Thing (proj)"
+
+
+def snap(lab, n, *, workspace=True, status="idle", agent=True, extra=0):
+    """The n-th herdr api snapshot: other workspaces (extra changes it), and the worktree's if workspace."""
+    wss = [{"workspace_id": "w1", "label": "Launcher"}] + [{"workspace_id": f"x{i}", "label": f"Other{i}"} for i in range(extra)]
+    panes = [{"pane_id": "w1:p1", "workspace_id": "w1"}]
+    if workspace:
+        wss.append({"workspace_id": "wFH", "label": LABEL})
+        pane = {"pane_id": "wFH:p1", "workspace_id": "wFH", "agent_status": status}
+        if agent:
+            pane["agent"] = "claude"
+        panes.append(pane)
+    lab.touch(f"snap.{n}.json", json.dumps({"id": "x", "result": {"snapshot": {"workspaces": wss, "panes": panes}}}))
+
+
+def fired(lab) -> dict:
+    return json.loads((lab.state / "boot.fired.json").read_text(encoding="utf-8"))
+
+
+def notes(lab, clock) -> list:
+    return lab.calls("notify.log")
+
+
+def go(lab, monkeypatch, *args):
+    lab.touch("server_up")
+    arm(*args)
+    reboot(monkeypatch)
+    return boot.main(RUN)
+
+
+def test_the_resume_waits_until_herdr_has_restored_the_pane(lab, clock, monkeypatch):
+    # herdr answers at once, but the worktree's pane is "unknown" for the first calls: grove open would fail on it
+    snap(lab, 0, status="unknown")
+    snap(lab, 1, status="unknown", extra=1)
+    snap(lab, 2, status="idle", extra=1)
+    lab.touch("restored_at", "2")
+    lab.touch("restored_needed")
+    assert go(lab, monkeypatch, "--prompt", "go") == 0
+    assert len(lab.calls("grove.log")) == 1  # one grove open, after the restore: it never saw a missing pane
+    assert fired(lab)["result"] == "delivered"
+
+
+def test_a_pane_restored_late_is_retried_when_nothing_was_typed(lab, clock, monkeypatch):
+    # the snapshot said idle, but grove open still hit a pane that was not there: nothing on its screen, so once more
+    snap(lab, 0)
+    lab.touch("seq", "grove.HerdrError: pane wFH:p1 not found\nok\n")
+    assert go(lab, monkeypatch, "--prompt", "go") == 0
+    assert len(lab.calls("grove.log")) == 2
+    assert fired(lab)["result"] == "delivered" and not lab.calls("notify.log")
+
+
+def test_a_pane_that_is_never_restored_fails_once_and_tells_the_owner(lab, clock, monkeypatch):
+    snap(lab, 0, status="unknown")  # the agent is there but never gets a state
+    lab.touch("seq", "grove.HerdrError: pane wFH:p1 not found\n" * 20)
+    assert go(lab, monkeypatch, "--prompt", "go") == 1
+    assert len(lab.calls("grove.log")) == 1  # nothing says it was not typed: not tried again
+    last = fired(lab)
+    assert last["result"] == "failed" and "pane wFH:p1 not found" in last["detail"]
+    import time as real
+
+    for _ in range(50):
+        if lab.calls("notify.log"):
+            break
+        real.sleep(0.1)
+    assert "Boot resume failed" in lab.calls("notify.log")[0] and "proj/GH-1-Thing" in lab.calls("notify.log")[0]
+
+
+def test_a_failure_after_the_prompt_went_in_is_never_typed_twice(lab, clock, monkeypatch):
+    # send-text worked, then Enter hit "pane not found": the prompt is on the screen
+    snap(lab, 0)
+    lab.touch("seq", "grove.HerdrError: pane wFH:p1 not found|typed\nok\n")
+    assert go(lab, monkeypatch, "--prompt", "do the thing") == 0
+    assert len(lab.calls("grove.log")) == 1
+    last = fired(lab)
+    assert last["result"] == "delivered" and "on the agent's screen" in last["detail"]
+
+
+def test_an_unclear_failure_stays_a_failure_when_the_screen_cannot_be_read(lab, clock, monkeypatch):
+    snap(lab, 0)
+    lab.touch("pane_read_fail")
+    lab.touch("seq", "grove.HerdrError: pane wFH:p1 not found|typed\nok\n")
+    assert go(lab, monkeypatch, "--prompt", "do the thing") == 1
+    assert len(lab.calls("grove.log")) == 1 and fired(lab)["result"] == "failed"
+
+
+def test_an_unclear_failure_stays_a_failure_when_herdr_cannot_say(lab, clock, monkeypatch):
+    # no snapshot at all (the fake herdr of the older tests): the old behaviour, one try
+    lab.touch("seq", "grove.HerdrError: pane wFH:p1 not found|typed\nok\n")
+    assert go(lab, monkeypatch, "--prompt", "do the thing") == 1
+    assert len(lab.calls("grove.log")) == 1
+
+
+def test_a_start_that_timed_out_but_started_the_agent_is_found(lab, clock, monkeypatch):
+    # "timed out waiting for agent startup": the agent did start and got its prompt as its first message
+    snap(lab, 0, workspace=False)
+    lab.touch("snap_typed.json", json.dumps({"result": {"snapshot": {"workspaces": [{"workspace_id": "wFH", "label": LABEL}], "panes": [
+        {"pane_id": "wFH:p1", "workspace_id": "wFH", "agent": "claude", "agent_status": "working"}]}}}))
+    lab.touch("seq", "herdr: timed out waiting for agent startup; herdr would not open a workspace|typed\nok\n")
+    assert go(lab, monkeypatch, "--prompt", "go on") == 0
+    assert len(lab.calls("grove.log")) == 1 and fired(lab)["result"] == "delivered"
+
+
+def test_a_prompt_already_on_the_screen_from_an_earlier_boot_does_not_count(lab, clock, monkeypatch):
+    snap(lab, 0)
+    lab.touch("pane.txt", "go\n")  # the same prompt, armed in an earlier boot
+    lab.touch("seq", "grove.HerdrError: pane wFH:p1 not found\nok\n")
+    assert go(lab, monkeypatch, "--prompt", "go") == 0
+    assert len(lab.calls("grove.log")) == 2  # not mistaken for this boot's delivery
+
+
+def test_a_multi_line_prompt_is_delivered_as_one_line_pointing_at_a_private_file(lab, clock, monkeypatch):
+    snap(lab, 0, workspace=False)  # no agent there yet: grove open will start one
+    prompt = "line one\nline two\n\nline three"
+    assert go(lab, monkeypatch, "--prompt", prompt) == 0
+    (call,) = lab.calls("grove.log")
+    path = lab.state / "boot-prompt.txt"
+    assert "\n" not in call["stdin"].strip() and str(path) in call["stdin"]
+    assert path.read_text(encoding="utf-8") == prompt and stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_a_one_line_prompt_is_delivered_as_it_is(lab, clock, monkeypatch):
+    assert go(lab, monkeypatch, "--prompt", "just this") == 0
+    assert lab.calls("grove.log")[0]["stdin"] == "just this" and not (lab.state / "boot-prompt.txt").exists()
+
+
+def test_herdr_is_started_outside_the_boot_units_cgroup(lab, clock, monkeypatch):
+    from conftest import _exe
+
+    _exe(lab.bin / "systemd-run", '#!{py}\nimport os, sys\nd = os.environ["FAKE_DIR"]\nopen(os.path.join(d, "systemd-run.log"), "a").write(" ".join(sys.argv[1:]) + "\\n")\nopen(os.path.join(d, "server_started"), "w").close()\n')
+    arm("--prompt", "go")
+    reboot(monkeypatch)
+    assert boot.main(RUN) == 0
+    (line,) = lab.calls("systemd-run.log")
+    assert "--user" in line and "--unit=grove-herdr-server" in line and line.endswith("herdr server")
+    assert "server" not in lab.calls("herdr.log")  # not started as a child of this run
+
+
+def test_herdr_is_started_as_a_child_when_systemd_run_is_not_there(lab, clock, monkeypatch):
+    arm("--prompt", "go")
+    reboot(monkeypatch)
+    assert boot.main(RUN) == 0
+    assert "server" in lab.calls("herdr.log")
