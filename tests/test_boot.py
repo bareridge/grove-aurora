@@ -490,6 +490,24 @@ def test_a_fast_start_is_waited_for_before_any_enter(lab, clock, monkeypatch):
     assert not [c for c in lab.calls("herdr.log") if c.startswith("pane send-keys")]
 
 
+def test_a_busy_agent_whose_screen_never_shows_the_token_is_unknown_not_retried(lab, clock, monkeypatch):
+    snap(lab, 0, status="working")  # wait_restored
+    snap(lab, 1, status="working")  # before the send
+    snap(lab, 2, status="idle")     # afterwards: idle, no token: it may still have been typed behind the busy turn
+    lab.touch("seq", "grove.HerdrError: pane wFH:p1 not found\nok\n")
+    assert go(lab, monkeypatch, "--prompt", "x") == 1
+    assert len(lab.calls("grove.log")) == 1 and fired(lab)["result"] == "failed" and no_ok_mark(lab)
+
+
+def test_enter_followed_by_a_fast_turn_is_never_retried(lab, clock, monkeypatch):
+    typed_then_error(lab, "idle")  # token on an idle agent: Enter is pressed ...
+    lab.touch("snap_enter.json", shown(lab, "idle"))  # ... and the turn is over before the next look
+    lab.touch("clear_on_enter")  # the token has scrolled off the screen
+    assert go(lab, monkeypatch, "--prompt", "x") == 1
+    assert len(lab.calls("grove.log")) == 1 and fired(lab)["result"] == "failed" and no_ok_mark(lab)
+    assert [c for c in lab.calls("herdr.log") if c.startswith("pane send-keys")] == ["pane send-keys wFH:p1 Enter"]
+
+
 def test_every_firing_has_its_own_token(lab, clock, monkeypatch):
     assert go(lab, monkeypatch, "--prompt", "one") == 0
     arm("--prompt", "two")

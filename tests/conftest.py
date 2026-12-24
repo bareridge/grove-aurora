@@ -45,7 +45,9 @@ if a[:2] == ["api", "snapshot"] and has("snap.0.json"):
     if has("restored_at") and n >= int(open(os.path.join(d, "restored_at")).read()): touch("restored")
     sys.stdout.write(open(os.path.join(d, "snap.%d.json" % k)).read()); sys.exit(0)
 if a[:2] == ["pane", "send-keys"]:
-    touch("enter_pressed"); sys.exit(0)
+    touch("enter_pressed")
+    if has("clear_on_enter"): open(os.path.join(d, "pane.txt"), "w").close()  # a fast turn: the line is gone from the screen
+    sys.exit(0)
 if a[:2] == ["pane", "read"]:
     if has("pane_read_fail"): print("pane not found", file=sys.stderr); sys.exit(1)
     if has("pane.txt"): sys.stdout.write(open(os.path.join(d, "pane.txt")).read())

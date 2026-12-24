@@ -646,10 +646,13 @@ def settle_unclear(state: dict, token: str, busy_before: bool | None, deadline: 
     ("sent", what was seen) only when the token is on its screen and it is working, seen now, after the send:
     an agent that was already working on something else counts once it has been seen idle. Token on the screen
     of an idle agent (given a few polls, so a fast start is not missed): Enter once, then look again.
-    ("not_sent", ...): the agent is up and idle without the token on two reads. Everything else is
+    ("not_sent", ...): only when nothing in this call hinted at the line: the agent was idle before the send, is
+    idle without the token on two reads, and the token was never seen, no Enter pressed, no turn started.
+    Everything else is
     ("unknown", why), which the caller fails on and never retries."""
     stop = min(deadline, time.monotonic() + SETTLE_WAIT)
     idle_seen, idle_polls, pressed, after, absent = False, 0, False, 0, 0
+    seen = worked = False  # any hint in this call that the line was typed: the token on a screen, a turn started
     while True:
         snap = herdr_snapshot()
         if snap is None:
@@ -662,6 +665,8 @@ def settle_unclear(state: dict, token: str, busy_before: bool | None, deadline: 
                 return "unknown", "the agent's screen cannot be read"
             idle = status in ("idle", "done")
             idle_seen = idle_seen or idle
+            seen = seen or n > 0
+            worked = worked or (status == "working" and busy_before is False)
             if n and status == "working" and (busy_before is False or idle_seen):
                 return "sent", "the token is on the agent's screen and the agent is working"
             if n and idle:
@@ -677,7 +682,11 @@ def settle_unclear(state: dict, token: str, busy_before: bool | None, deadline: 
             elif not n and idle:
                 absent += 1
                 if absent >= 2:
-                    return "not_sent", "the agent is idle and the token is not on its screen"
+                    if busy_before is not False:
+                        return "unknown", "the agent was busy (or not known to be idle) before the send, and the token never showed"
+                    if seen or pressed or worked:
+                        return "unknown", "the token or a turn was seen earlier, now the token is gone: it may have been typed"
+                    return "not_sent", "the agent was idle before the send, is idle now, and the token was never on its screen"
             else:
                 absent = 0
         if time.monotonic() >= stop:
