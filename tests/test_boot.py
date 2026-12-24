@@ -385,7 +385,7 @@ def test_a_line_typed_and_submitted_is_delivered_once(lab, clock, monkeypatch):
     assert not [c for c in lab.calls("herdr.log") if c.startswith("pane send-keys")]
 
 
-def test_a_line_typed_but_not_submitted_gets_one_enter(lab, clock, monkeypatch):
+def test_a_line_typed_but_not_submitted_gets_enter(lab, clock, monkeypatch):
     typed_then_error(lab, "idle")
     lab.touch("snap_enter.json", shown(lab, "working"))
     assert go(lab, monkeypatch, "--prompt", "do the thing") == 0
@@ -586,3 +586,45 @@ def test_an_exit_0_with_no_sign_of_the_line_fails(lab, clock, monkeypatch):
     assert go(lab, monkeypatch, "--prompt", "go") == 1
     assert len(lab.calls("grove.log")) == 1 and fired(lab)["result"] == "failed" and no_ok_mark(lab)
     assert not enters(lab)
+
+
+def test_a_busy_agent_that_grove_open_waited_for_is_delivered_on_exit_0(lab, clock, monkeypatch):
+    snap(lab, 0, status="working")  # busy when the resume began; grove open waits for idle, then types and exits 0
+    lab.touch("fail_count", "1")
+    lab.touch("snap_typed.json", shown(lab, "working"))
+    assert go(lab, monkeypatch, "--prompt", "go") == 0
+    assert fired(lab)["result"] == "delivered" and not enters(lab)
+
+
+def test_a_blocked_agent_that_was_idle_before_took_the_line(lab, clock, monkeypatch):
+    snap(lab, 0)
+    lab.touch("snap_typed.json", shown(lab, "blocked"))
+    assert go(lab, monkeypatch, "--prompt", "go") == 0
+    assert "blocked" in fired(lab)["detail"] and not enters(lab)
+
+
+def screen(token_in_box: bool) -> str:
+    return "❯ [resume-X] go\n\n● done\n\n❯ \n" if not token_in_box else "● earlier\n\n❯ [resume-X] go\n\n⏵⏵ auto mode\n"
+
+
+def test_a_fast_turn_already_over_is_told_from_an_unsent_line_by_the_input_box(lab, clock, monkeypatch):
+    snap(lab, 0)
+    lab.touch("snap_typed.json", shown(lab, "done"))
+    # the screen shows the token in the scrollback, a fresh empty prompt after it
+    monkeypatch.setattr(boot, "screen_read", lambda pid, tok: (1, False))
+    assert go(lab, monkeypatch, "--prompt", "go") == 0
+    assert fired(lab)["result"] == "delivered" and "scrollback" in fired(lab)["detail"] and not enters(lab)
+
+
+def test_the_token_in_the_input_box_is_told_from_one_in_the_scrollback(monkeypatch):
+    import subprocess as sp
+
+    class R:
+        returncode = 0
+        def __init__(self, out): self.stdout = out
+
+    for box, want in ((True, (1, True)), (False, (1, False))):
+        monkeypatch.setattr(sp, "run", lambda *a, _o=screen(box), **k: R(_o.replace("X", "abc123")))
+        assert boot.screen_read("p", "[resume-abc123]") == want
+    monkeypatch.setattr(sp, "run", lambda *a, **k: R("[resume-abc123] no marker here"))
+    assert boot.screen_read("p", "[resume-abc123]") == (1, None)

@@ -596,14 +596,30 @@ def _squash(text: str) -> str:
     return " ".join(text.split())
 
 
-def screen_count(pane_id: str, marker: str) -> int | None:
-    """How many times marker is on the pane's recent screen and scrollback; None when it cannot be read."""
+PROMPT_MARK = "❯"  # the agent's input marker: what stands after the last one is the input box (claude's), the rest is scrollback
+
+
+def screen_read(pane_id: str, marker: str) -> tuple[int, bool | None] | None:
+    """(how many times marker is on the pane's recent screen and scrollback, whether it stands in the input
+    box); None when the screen cannot be read. In the box only if it stands after the last prompt marker;
+    None when the screen has no prompt marker (an agent whose box cannot be told apart)."""
     try:
         r = subprocess.run(["herdr", "pane", "read", pane_id, "--source", "recent-unwrapped", "--lines", "800"],
                            capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return _squash(r.stdout).count(marker) if r.returncode == 0 else None
+    if r.returncode != 0:
+        return None
+    n = _squash(r.stdout).count(marker)
+    if PROMPT_MARK not in r.stdout:
+        return n, None
+    return n, marker in r.stdout.rsplit(PROMPT_MARK, 1)[1]
+
+
+def screen_count(pane_id: str, marker: str) -> int | None:
+    """How many times marker is on the pane's recent screen and scrollback; None when it cannot be read."""
+    got = screen_read(pane_id, marker)
+    return None if got is None else got[0]
 
 
 def press_enter(pane_id: str) -> bool:
@@ -661,15 +677,20 @@ def settle_unclear(state: dict, token: str, busy_before: bool | None, deadline: 
         pane = pick_pane(snap, state)
         status = pane.get("agent_status") if pane else None
         if pane and status not in (None, "unknown"):
-            n = screen_count(pane["pane_id"], token)
-            if n is None:
+            got = screen_read(pane["pane_id"], token)
+            if got is None:
                 return "unknown", "the agent's screen cannot be read"
+            n, in_box = got
             idle = status in ("idle", "done")
             idle_seen = idle_seen or idle
             seen = seen or n > 0
             worked = worked or (status == "working" and busy_before is False)
             if n and status == "working" and (busy_before is False or idle_seen):
                 return "sent", "the token is on the agent's screen and the agent is working"
+            if n and status == "blocked" and busy_before is False:
+                return "sent", "the token is on the agent's screen and the agent, idle before the send, is blocked: it took the line and asks something"
+            if n and idle and in_box is False and busy_before is not None:
+                return "sent", "the token is in the agent's scrollback, not its input box, and the agent is idle: the turn is already over"
             if n and idle:
                 idle_polls += 1
                 if pressed:
@@ -731,7 +752,8 @@ def deliver(state: dict, deadline: float) -> tuple[bool, str]:
             # Exit 0 only says the line was typed: Enter may have been lost (an agent just restored does not take
             # keys at once), leaving it unsent in the input box. Same evidence as after an unclear error.
             said = (r.stdout.strip().splitlines() or ["done"])[-1]
-            verdict, seen = settle_unclear(state, token, busy_before, deadline)
+            # grove open waits for an idle agent before it types, so whatever the agent was doing before does not count
+            verdict, seen = settle_unclear(state, token, False, deadline)
             if verdict == "sent":
                 return True, f'grove open reported "{said}", and {seen}'
             return False, f'grove open reported "{said}", but {seen if verdict != "not_sent" else "the token never showed on the agent"} (not tried again)'
