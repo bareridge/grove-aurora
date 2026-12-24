@@ -62,6 +62,11 @@ if a[:2] == ["pane", "send-keys"]:
     sys.exit(0)
 if a[:2] == ["pane", "read"]:
     if has("pane_read_fail"): print("pane not found", file=sys.stderr); sys.exit(1)
+    if has("read_fails_once_typed") and has("pane.txt") and not has("pane_read_fails_after_typed"): print("pane not found", file=sys.stderr); sys.exit(1)
+    for flag in ("pane_read_fails", "pane_read_fails_after_typed"):  # the first N reads fail (the latter: counted from the typing)
+        if has(flag) and (flag == "pane_read_fails" or has("pane.txt")):
+            n = int(open(os.path.join(d, flag)).read() or 0)
+            if n > 0: open(os.path.join(d, flag), "w").write(str(n - 1)); print("pane not found", file=sys.stderr); sys.exit(1)
     if has("pane.txt"): sys.stdout.write(open(os.path.join(d, "pane.txt")).read())
     sys.exit(0)
 sys.exit(64)
@@ -85,6 +90,7 @@ if has("seq"):  # one line per call: "ok", or an error message ("|typed": the pr
         if first != "ok":
             msg, _, how = first.partition("|")
             if how == "typed": open(os.path.join(d, "pane.txt"), "a").write(rec["stdin"] + "\\n")
+            if how == "touched": open(os.path.join(d, "pane.txt"), "a").close()  # the screen exists but does not show the line
             print(msg, file=sys.stderr); sys.exit(1)
 if has("restored_needed") and not has("restored"):
     print("grove.HerdrError: pane wFH:p1 not found", file=sys.stderr); sys.exit(1)
