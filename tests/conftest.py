@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 FAKE_HERDR = """#!{py}
-import os, sys
+import json, os, sys
 d = os.environ["FAKE_DIR"]
 def touch(n): open(os.path.join(d, n), "w").close()
 def has(n): return os.path.exists(os.path.join(d, n))
@@ -29,6 +29,15 @@ if a[:2] == ["status", "server"]:
     print("status: not running"); sys.exit(1)
 if a[:1] == ["server"]:
     touch("server_started"); sys.exit(0)
+def typed_ok():  # a snapshot grove open made is from its own boot: after a reboot the screen is new
+    return has("snap_typed.json") and has("pane.txt") and (not has("auto_boot") or open(os.path.join(d, "auto_boot")).read() == os.environ.get("GROVE_AURORA_BOOT_ID", ""))
+def pane_snap(status):
+    pane = {{"pane_id": "wFH:p1", "workspace_id": "wFH", "agent": "claude", "agent_status": status}}
+    ws = {{"workspace_id": "wFH", "label": "GH-1-Thing (proj)"}}
+    return json.dumps({{"id": "x", "result": {{"snapshot": {{"workspaces": [ws], "panes": [pane]}}}}}})
+if a[:2] == ["api", "snapshot"] and not has("snap.0.json") and not has("no_default_snap"):
+    # a test that gave no snapshots: the armed agent is idle until grove open has typed its line, then working
+    sys.stdout.write(open(os.path.join(d, "snap_typed.json")).read() if typed_ok() else pane_snap("idle")); sys.exit(0)
 if a[:2] == ["api", "snapshot"] and has("snap.0.json"):
     # snap.<n>.json: the n-th call's snapshot (the last one stays once the calls pass it); "restored" appears with snap.<restored_at>
     n = int(open(os.path.join(d, "snap_n")).read()) if has("snap_n") else 0
@@ -40,11 +49,14 @@ if a[:2] == ["api", "snapshot"] and has("snap.0.json"):
         open(os.path.join(d, "typed_n"), "w").write(str(t + 1))
         while t and not has("snap_typed.%d.json" % t): t -= 1
         sys.stdout.write(open(os.path.join(d, "snap_typed.%d.json" % t)).read()); sys.exit(0)
-    if has("snap_typed.json") and has("pane.txt"): sys.stdout.write(open(os.path.join(d, "snap_typed.json")).read()); sys.exit(0)
+    if typed_ok(): sys.stdout.write(open(os.path.join(d, "snap_typed.json")).read()); sys.exit(0)
     while k and not has("snap.%d.json" % k): k -= 1
     if has("restored_at") and n >= int(open(os.path.join(d, "restored_at")).read()): touch("restored")
     sys.stdout.write(open(os.path.join(d, "snap.%d.json" % k)).read()); sys.exit(0)
 if a[:2] == ["pane", "send-keys"]:
+    if has("lose_enters"):  # the agent is not taking keys yet: the first N presses are lost
+        n = int(open(os.path.join(d, "lose_enters")).read() or 0)
+        if n > 0: open(os.path.join(d, "lose_enters"), "w").write(str(n - 1)); sys.exit(0)
     touch("enter_pressed")
     if has("clear_on_enter"): open(os.path.join(d, "pane.txt"), "w").close()  # a fast turn: the line is gone from the screen
     sys.exit(0)
@@ -85,6 +97,13 @@ if has("fail_count"):
     n = int(open(p).read() or 0)
     if n > 0:
         open(p, "w").write(str(n - 1)); print("the agent is working: nothing was sent", file=sys.stderr); sys.exit(1)
+if not has("no_type"):  # the line is on the agent's screen and the agent is working on it
+    open(os.path.join(d, "pane.txt"), "a").write(rec["stdin"] + "\\n")
+    if not has("snap_typed.json") or has("auto_boot"):
+        open(os.path.join(d, "auto_boot"), "w").write(os.environ.get("GROVE_AURORA_BOOT_ID", ""))
+        pane = {{"pane_id": "wFH:p1", "workspace_id": "wFH", "agent": "claude", "agent_status": "working"}}
+        ws = {{"workspace_id": "wFH", "label": "GH-1-Thing (proj)"}}
+        open(os.path.join(d, "snap_typed.json"), "w").write(json.dumps({{"id": "x", "result": {{"snapshot": {{"workspaces": [ws], "panes": [pane]}}}}}}))
 print("Sent the prompt to the claude in the workspace.")
 """
 
