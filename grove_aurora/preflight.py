@@ -108,19 +108,22 @@ def check_systemd_watchdog() -> list[dict]:
     return out
 
 
-def _encrypted(dev: str, seen: set | None = None) -> bool:
-    """Whether the device-mapper device `dev` (dm-N) is a LUKS volume or sits on one (LVM on LUKS)."""
+def luks_backing(dev: str, seen: set | None = None) -> str | None:
+    """The block device (e.g. sda2) that holds the LUKS volume the device-mapper device `dev` (dm-N) is or sits on, else None."""
     seen = seen or set()
     if dev in seen:
-        return False
+        return None
     seen.add(dev)
     d = sys_root() / "class" / "block" / dev
     try:
-        if (d / "dm" / "uuid").read_text().startswith("CRYPT-LUKS"):
-            return True
+        luks = (d / "dm" / "uuid").read_text().startswith("CRYPT-LUKS")
     except OSError:
-        pass
-    return any(_encrypted(s.name, seen) for s in (d / "slaves").glob("*"))
+        luks = False
+    for s in sorted((d / "slaves").glob("*")):
+        found = s.name if luks else luks_backing(s.name, seen)
+        if found:
+            return found
+    return None
 
 
 def _root_device() -> str | None:
@@ -139,6 +142,17 @@ def _root_device() -> str | None:
     return ""
 
 
+def crypttab_tpm2() -> bool:
+    try:
+        return "tpm2-device" in (root_fs() / "etc" / "crypttab").read_text()
+    except OSError:
+        return False
+
+
+def aurora_hook() -> bool:
+    return any((root_fs() / d / "initramfs-tools/hooks/aurora-sep").exists() for d in ("usr/share", "etc"))
+
+
 def check_root_encryption() -> dict:
     """Whether the root volume is LUKS, and whether this machine can open it at boot without a person. Reads
     /proc/mounts, /sys and /etc/crypttab only: a keyslot itself cannot be read without root, so what opens
@@ -149,17 +163,13 @@ def check_root_encryption() -> dict:
     dev = _root_device()
     if dev is None:
         return check(name, WARN, "cannot read /proc/mounts, so whether the root volume is encrypted is unknown")
-    if not dev or not _encrypted(dev):
+    if not dev or not luks_backing(dev):
         return check(name, PASS, "the root volume is not encrypted")
-    try:
-        crypttab = (root_fs() / "etc" / "crypttab").read_text()
-    except OSError:
-        crypttab = ""
-    if "tpm2-device" in crypttab:
+    if crypttab_tpm2():
         return check(name, PASS, "encrypted; /etc/crypttab opens it with tpm2")
-    if (root_fs() / "usr/share/initramfs-tools/hooks/aurora-sep").exists() or (root_fs() / "etc/initramfs-tools/hooks/aurora-sep").exists():
+    if aurora_hook():
         return check(name, PASS, "encrypted; the aurora-sep initramfs hook is installed (whether a keyslot is enrolled cannot be read without root)")
-    return check(name, WARN, "encrypted, and nothing here opens it at boot: an unattended boot stops at the disk password, so the plan will wait for a person")
+    return check(name, WARN, "encrypted, and nothing here opens it at boot: an unattended boot stops at the disk password, so the plan will wait for a person (grove boot unlock on, opt-in)")
 
 
 def check_linger() -> dict:

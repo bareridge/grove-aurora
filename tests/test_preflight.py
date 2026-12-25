@@ -43,7 +43,7 @@ def set_root(lab, source, luks=None, crypttab=None, hook=False):
         (d / "dm/uuid").write_text(uuid + "\n")
         (d / "slaves").mkdir(exist_ok=True)
         for s in slaves:
-            (d / "slaves" / s).mkdir()
+            (d / "slaves" / s).mkdir(exist_ok=True)
             (lab.sysroot / "class/block" / s).mkdir(exist_ok=True)
     (lab.rootfs / "etc").mkdir(exist_ok=True)
     if crypttab is not None:

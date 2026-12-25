@@ -970,10 +970,12 @@ def parser() -> argparse.ArgumentParser:
     i.set_defaults(fn=cmd_install)
     u = sub.add_parser("uninstall", help="remove the login hook")
     u.set_defaults(fn=cmd_uninstall)
-    from grove_aurora import deadman, plan
+    from grove_aurora import deadman, plan, unlock
 
     pl = sub.add_parser("plan", help="multi-boot plan runner: run, status, record, reset")
     plan.add_subcommands(pl)
+    ul = sub.add_parser("unlock", help="opt-in: open the encrypted root at boot by itself: status, on, off")
+    unlock.add_subcommands(ul)
     dm = sub.add_parser("deadman", help="connectivity dead-man's switch: arm, status, cancel, verify, check, watch")
     deadman.add_subcommands(dm)
     return p

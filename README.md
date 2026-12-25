@@ -21,6 +21,7 @@ grove boot clear
 grove boot run [--timeout <seconds>] [--no-network-check]
 grove boot install [--method auto|systemd|autostart]
 grove boot uninstall
+grove boot unlock status | on [--yes] [--no-linger] | off
 ```
 
 - **`arm`** records the worktree and its branch, the agent (`--agent`, else the one grove last started there), the prompt (a default says to check the state and continue) and the current boot ID, in `~/.grove/aurora/boot.json`. Without `--repo` and `--folder` it is the worktree you are in.
@@ -31,6 +32,7 @@ grove boot uninstall
   - **Extra checks** are listed in `.grove-aurora-preflight.json` at the root of the worktree: `{"checks": [{"name": "...", "command": ["prog", "arg"]}]}`. Each command runs in the worktree (30 s limit): exit 0 passes, 2 warns, anything else fails, its last output line is the detail. Device-specific checks belong in the repo under test, not in this plugin. They run only for `preflight` and `arm --preflight`.
   - **`arm --preflight`** runs it first and refuses to arm on a fail. Without the option, `arm` only prints a one-line hint when preflight would fail (without the herdr check or the extra checks, which would start processes).
 
+- **`unlock`** (opt-in, never on by default) lets the machine open its LUKS root at boot by itself, so an unattended test boot does not stop at the disk password. `status` only reads. `on` first says what it gives up (whoever can start the machine gets past the disk encryption, only the login screen is left; the disk is still useless in another machine; the passphrase keeps working) and wants a typed yes (`--yes` skips it). Then, with `sudo`, which asks for itself: it builds the new boot image (`update-initramfs`) into a temp folder and checks it holds the hook (`lsinitramfs`) while the machine is still untouched; keeps the old image beside the new one (`initrd.img-<release>.grove-aurora-old`) and swaps it in; enrols the key with `aurora-sep-cryptenroll` (Apple Silicon with `aurora-sep-luks`, the Secure Enclave) or `systemd-cryptenroll --tpm2-device=auto`, which asks for the passphrase on your terminal: grove never sees or stores it; tests that the key opens the volume (`cryptsetup open --test-passphrase --token-only`); and turns on `loginctl enable-linger` if it is off (`--no-linger` leaves it). Any failure runs `off` at once and says whether the machine is back to password only. `off` removes the key, puts the old image back and turns linger off only if `on` turned it on; what was done is kept in `~/.grove/aurora/unlock.json`. The TPM2 way needs `tpm2-device=auto` in the root's `/etc/crypttab` already: grove does not edit it. No key file is stored anywhere.
 - **`deadman`** is an unprivileged connectivity dead-man's switch stored under `~/.grove/aurora/`:
   - **Machine-local config** (`~/.grove/aurora/deadman.config.json`, never in this repo): `{"recovery_command": [...]}`, with optional `"arm_command"` (supports `{minutes}` placeholder) and `"cancel_command"`. Privileged wrappers (`sudo`, `su`, `doas`, `pkexec`) are refused; the plugin never runs `sudo` and never reboots by its own choice. On Linux, the default kernel stays on the known-good stable kernel (test kernels are one-shot booted), so a plain reboot configured by the owner returns to the stable kernel.
   - **Verified gate:** `arm --minutes N` refuses unless the recovery command has been verified on that machine (`deadman verify`, which runs the configured command with `GROVE_AURORA_DEADMAN_VERIFY=1`, or `deadman verify --record` to record manual verification after checking the executable exists). Changing the machine ID or `recovery_command` requires verifying again.
@@ -50,7 +52,7 @@ Each time the login hook runs it adds one entry (boot ID, time, kernel release, 
 
 - **One-shot and fail-closed.** `run` takes the armed state (an atomic rename) before it does anything else, so a failure, a crash or a second hook racing the first can never cause a second firing or a reboot loop. Run again in the same boot, it does nothing and stays armed.
 - **Preflight only reads**: no write to `/sys`, no `sudo`, no change to systemd, and no watchdog device is opened (opening one arms it on many drivers).
-- **Unprivileged.** It never uses `sudo`, never reboots, never touches `/boot`, the bootloader or system units.
+- **Unprivileged**, except `unlock on|off`, which a person runs and which uses `sudo` for the steps above and nothing else. It never reboots, never touches `/boot`, the bootloader or system units.
 - **Nothing happens unless armed**, and nothing is installed without `grove boot install`.
 - If the boot ID cannot be read (`/proc/sys/kernel/random/boot_id` on Linux, `kern.boottime` on macOS), `arm` refuses and `run` does nothing.
 
