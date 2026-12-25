@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,11 @@ def check(name: str, status: str, detail: str) -> dict:
 def sys_root() -> Path:
     """Where /sys is (GROVE_AURORA_SYS stands in for it, tests)."""
     return Path(os.environ.get("GROVE_AURORA_SYS") or "/sys")
+
+
+def root_fs() -> Path:
+    """Where / is for the files read below (GROVE_AURORA_ROOTFS stands in for it, tests)."""
+    return Path(os.environ.get("GROVE_AURORA_ROOTFS") or "/")
 
 
 def _systemctl(*args: str) -> subprocess.CompletedProcess | None:
@@ -100,6 +106,70 @@ def check_systemd_watchdog() -> list[dict]:
         else:
             out.append(check(name, PASS, f"{key}={usec / 1e6:g}s"))
     return out
+
+
+def _encrypted(dev: str, seen: set | None = None) -> bool:
+    """Whether the device-mapper device `dev` (dm-N) is a LUKS volume or sits on one (LVM on LUKS)."""
+    seen = seen or set()
+    if dev in seen:
+        return False
+    seen.add(dev)
+    d = sys_root() / "class" / "block" / dev
+    try:
+        if (d / "dm" / "uuid").read_text().startswith("CRYPT-LUKS"):
+            return True
+    except OSError:
+        pass
+    return any(_encrypted(s.name, seen) for s in (d / "slaves").glob("*"))
+
+
+def _root_device() -> str | None:
+    """The dm-N the root is mounted from, '' when it is not device-mapper, None when /proc/mounts cannot be read."""
+    try:
+        mounts = (root_fs() / "proc" / "mounts").read_text().splitlines()
+    except OSError:
+        return None
+    src = next((m.split()[0] for m in mounts if m.split()[1:2] == ["/"]), "")
+    if src.startswith("/dev/dm-"):
+        return src[5:]
+    if src.startswith("/dev/mapper/"):
+        for name in (sys_root() / "class" / "block").glob("dm-*/dm/name"):
+            if name.read_text().strip() == src[12:]:
+                return name.parent.parent.name
+    return ""
+
+
+def check_root_encryption() -> dict:
+    """Whether the root volume is LUKS, and whether this machine can open it at boot without a person. Reads
+    /proc/mounts, /sys and /etc/crypttab only: a keyslot itself cannot be read without root, so what opens
+    the volume is judged from the crypttab options and the Aurora initramfs hook."""
+    name = "root-encryption"
+    if not linux():
+        return check(name, SKIP, f"not applicable on {sys.platform}")
+    dev = _root_device()
+    if dev is None:
+        return check(name, WARN, "cannot read /proc/mounts, so whether the root volume is encrypted is unknown")
+    if not dev or not _encrypted(dev):
+        return check(name, PASS, "the root volume is not encrypted")
+    try:
+        crypttab = (root_fs() / "etc" / "crypttab").read_text()
+    except OSError:
+        crypttab = ""
+    if "tpm2-device" in crypttab:
+        return check(name, PASS, "encrypted; /etc/crypttab opens it with tpm2")
+    if (root_fs() / "usr/share/initramfs-tools/hooks/aurora-sep").exists() or (root_fs() / "etc/initramfs-tools/hooks/aurora-sep").exists():
+        return check(name, PASS, "encrypted; the aurora-sep initramfs hook is installed (whether a keyslot is enrolled cannot be read without root)")
+    return check(name, WARN, "encrypted, and nothing here opens it at boot: an unattended boot stops at the disk password, so the plan will wait for a person")
+
+
+def check_linger() -> dict:
+    """The resume hook is a user service: after a boot with nobody logged in it runs only with lingering on."""
+    if not linux() or hook.status()["method"] != "systemd":
+        return check("linger", SKIP, "not applicable: the hook does not run as a systemd user service here")
+    user = pwd.getpwuid(os.getuid()).pw_name
+    if (root_fs() / "var/lib/systemd/linger" / user).exists():
+        return check("linger", PASS, f"on for {user}")
+    return check("linger", WARN, f"off for {user}: after a reboot nobody logs in, so the resume hook does not run (loginctl enable-linger)")
 
 
 def check_network() -> dict:
@@ -175,6 +245,8 @@ def run_checks(worktree: Path | None, quick: bool = False) -> list[dict]:
         check_watchdog_device(),
         *check_systemd_watchdog(),
         check_network(),
+        check_root_encryption(),
+        check_linger(),
         *([] if quick else [check_herdr()]),
         check_space(),
         *check_crash_loop(),

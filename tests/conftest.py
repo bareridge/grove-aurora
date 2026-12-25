@@ -193,6 +193,7 @@ def lab(tmp_path, monkeypatch) -> Lab:
     monkeypatch.setenv("GROVE_AURORA_BOOT_ID", "boot-1")
     monkeypatch.setenv("GROVE_AURORA_MACHINE_ID", "lab-machine-1")
     monkeypatch.delenv("GROVE_AURORA_GROVE", raising=False)
+    monkeypatch.setenv("GROVE_AURORA_ROOTFS", str(tmp_path / "rootfs"))  # stands in for / (mounts, crypttab, linger): the host's are never read
     monkeypatch.setenv("GROVE_DEV", str(lab.dev))
     monkeypatch.setenv("FAKE_DIR", str(lab.fake))
     monkeypatch.delenv("HERDR_PANE_ID", raising=False)
