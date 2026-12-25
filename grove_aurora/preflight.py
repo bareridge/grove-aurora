@@ -123,6 +123,24 @@ def _luks_name(dev: str, seen: set | None = None) -> str | None:
     return next(filter(None, (_luks_name(s.name, seen) for s in sorted((d / "slaves").glob("*")))), None)
 
 
+def luks_backing(dev: str, seen: set | None = None) -> str | None:
+    """The block device (e.g. sda2) that holds the LUKS volume the device-mapper device `dev` (dm-N) is or sits on, else None."""
+    seen = seen or set()
+    if dev in seen:
+        return None
+    seen.add(dev)
+    d = sys_root() / "class" / "block" / dev
+    try:
+        luks = (d / "dm" / "uuid").read_text().startswith("CRYPT-LUKS")
+    except OSError:
+        luks = False
+    for s in sorted((d / "slaves").glob("*")):
+        found = s.name if luks else luks_backing(s.name, seen)
+        if found:
+            return found
+    return None
+
+
 def _root_device() -> str | None:
     """The dm-N the root is mounted from; '' when it is a plain disk or partition; '?' when it is none of the
     kinds recognised (/dev/root, an overlay, a mapper name /sys does not list); None when /proc/mounts cannot be read."""
@@ -154,7 +172,8 @@ def crypttab_tpm2(mapping: str, text: str) -> bool:
 
 
 def aurora_hook() -> bool:
-    return any((root_fs() / d / "initramfs-tools/hooks/aurora-sep").exists() for d in ("usr/share", "etc"))
+    return any((root_fs() / d).exists() for d in ("usr/share/initramfs-tools/hooks/aurora-sep", "etc/initramfs-tools/hooks/aurora-sep",
+                                                   "usr/lib/initcpio/install/aurora-sep", "etc/initcpio/install/aurora-sep"))
 
 
 def check_root_encryption() -> dict:
@@ -183,7 +202,7 @@ def check_root_encryption() -> dict:
     if aurora_hook():
         return check(name, PASS, "encrypted; the aurora-sep initramfs hook is installed (whether a keyslot is enrolled cannot be read without root)")
     why = "" if crypttab is not None else " (/etc/crypttab could not be read)"
-    return check(name, WARN, f"encrypted, and nothing here opens it at boot{why}: an unattended boot stops at the disk password, so the plan will wait for a person")
+    return check(name, WARN, f"encrypted, and nothing here opens it at boot{why}: an unattended boot stops at the disk password, so the plan will wait for a person (grove boot unlock on, opt-in)")
 
 
 def check_linger() -> dict:
