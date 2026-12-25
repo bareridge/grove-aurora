@@ -52,7 +52,7 @@ Each time the login hook runs it adds one entry (boot ID, time, kernel release, 
 
 - **One-shot and fail-closed.** `run` takes the armed state (an atomic rename) before it does anything else, so a failure, a crash or a second hook racing the first can never cause a second firing or a reboot loop. Run again in the same boot, it does nothing and stays armed.
 - **Preflight only reads**: no write to `/sys`, no `sudo`, no change to systemd, and no watchdog device is opened (opening one arms it on many drivers).
-- **Unprivileged**, except `unlock on|off`, which a person runs and which uses `sudo` for the steps above and nothing else. It never reboots, never touches `/boot`, the bootloader or system units.
+- **Unprivileged**, except `unlock on|off`, which a person runs and which uses `sudo` for the steps above and nothing else. It never reboots and never touches the bootloader or system units; apart from `unlock`, never `/boot` either. `unlock` touches only the boot image (and its backup beside it), one keyslot and token, and the linger setting, and records each before it does it.
 - **Nothing happens unless armed**, and nothing is installed without `grove boot install`.
 - If the boot ID cannot be read (`/proc/sys/kernel/random/boot_id` on Linux, `kern.boottime` on macOS), `arm` refuses and `run` does nothing.
 
@@ -90,6 +90,7 @@ uv run pytest            # -n 2 by default
 | `grove_aurora/preflight.py` | `grove boot preflight`: the read-only checks |
 | `grove_aurora/deadman.py` | `grove boot deadman`: the connectivity dead-man's switch |
 | `grove_aurora/track.py` | the boot record: hung boots and crash loops |
+| `grove_aurora/unlock.py` | `grove boot unlock`: opt-in disk unlock at boot, with sudo, every step recorded and undone |
 | `grove_aurora/plan.py` | `grove boot plan`: the multi-boot plan-and-acknowledge runner |
 | `grove_aurora/hook.py` | the login hook: the systemd user unit and the autostart entry |
 | `tests/` | the suite; `conftest.py` has the fakes |

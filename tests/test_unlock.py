@@ -30,6 +30,8 @@ first = "enrol" if a and a[0].startswith("/dev/") else (a[0] if a else "")
 if has("fail." + tool) or has("fail.%s.%d" % (tool, n)) or has("fail.%s.%s" % (tool, first)):
     if has("partial." + tool + "." + first) and tool == "aurora-sep-cryptenroll": open(key("aurora-sep"), "w").close()  # the keyslot went in before the failure
     print(tool, "failed", file=sys.stderr); sys.exit(1)
+if tool == "cp" and has("partial.cp") and len(a) >= 2:  # a full /boot: part of the file is written, then it fails
+    open(a[-1], "w").write("PART"); print("cp: no space left on device", file=sys.stderr); sys.exit(1)
 if tool in ("mv", "cp", "rm"):
     paths = [x for x in a if not x.startswith("-")]
     if not all(under(x) for x in paths): print("OUTSIDE THE SANDBOX", a, file=sys.stderr); sys.exit(99)
@@ -257,7 +259,7 @@ def test_the_last_hooks_line_in_conf_d_wins(box):
 
 # --- every failure point goes back to password only ----------------------------------------------
 
-FAILS = ["mkinitcpio", "lsinitcpio", "cp.1", "cp.2", "mv", "sha256sum", "aurora-sep-cryptenroll.enrol", "aurora-sep-cryptenroll.--test", "loginctl"]
+FAILS = ["mkinitcpio", "lsinitcpio", "cp.1", "cp.2", "mv.1", "sha256sum", "aurora-sep-cryptenroll.enrol", "aurora-sep-cryptenroll.--test", "loginctl.enable-linger"]
 
 
 @pytest.mark.parametrize("fail", FAILS)
@@ -347,7 +349,7 @@ def test_an_existing_key_is_not_enrolled_again_and_off_leaves_it(box, capsys, ba
     assert f"a key ({backend}) that was there before still opens this disk" in out and "Password only" not in out
 
 
-@pytest.mark.parametrize("fail", ["mv", "aurora-sep-cryptenroll.--test"])
+@pytest.mark.parametrize("fail", ["mv.1", "aurora-sep-cryptenroll.--test"])
 def test_a_failed_on_with_their_key_does_not_claim_password_only(box, capsys, fail):
     box.fake.joinpath("key.aurora-sep").write_text("theirs")
     box.fails(fail)
@@ -386,25 +388,84 @@ def test_off_puts_the_old_image_back_when_it_is_still_ours(box):
     assert box.image.read_text() == "OLD IMAGE"
 
 
-# 7. Ctrl-C anywhere is a failure like any other
-@pytest.mark.parametrize("at", ["mkinitcpio", "mv", "enrol", "test", "loginctl"])
-def test_ctrl_c_rolls_back(box, monkeypatch, capsys, at):
-    real = unlock.subprocess.run
+# 7. Ctrl-C anywhere is a failure like any other: at every privileged call, before it runs and after it has finished
+CALLS = 10  # luksDump, mkinitcpio, lsinitcpio, cp, cp, mv, sha256sum, enrol, test, enable-linger
 
-    def run(cmd, *a, **k):
-        names = {"mkinitcpio": "mkinitcpio", "mv": "mv", "enrol": "aurora-sep-cryptenroll /dev", "test": "--test", "loginctl": "enable-linger"}
-        if names[at] in " ".join(cmd):
+
+@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize("k", range(1, CALLS + 1))
+def test_ctrl_c_at_every_call_rolls_back(box, monkeypatch, capsys, k, when):
+    real, n = unlock.subprocess.run, [0]
+
+    def run(cmd, *a, **kw):
+        n[0] += 1
+        if n[0] != k:
+            return real(cmd, *a, **kw)
+        if when == "before":
             raise KeyboardInterrupt
-        return real(cmd, *a, **k)
+        real(cmd, *a, **kw)
+        raise KeyboardInterrupt
 
     monkeypatch.setattr(unlock.subprocess, "run", run)
+    assert boot.main(["unlock", "on", "--yes"]) == 1
+    assert "NOT undone" not in capsys.readouterr().err
+    password_only(box)
+    assert n[0] >= k  # the call that was interrupted was reached
+
+
+def test_a_backup_copy_that_fails_half_way_leaves_nothing(box, capsys):
+    box.touch("partial.cp")
     assert boot.main(["unlock", "on", "--yes"]) == 1
     assert "back to password only" in capsys.readouterr().err
     password_only(box)
 
 
+def test_the_state_folder_need_not_exist(box, capsys):
+    import shutil
+
+    shutil.rmtree(boot.home())
+    assert not boot.home().exists()
+    assert boot.main(["unlock", "on", "--yes"]) == 0
+    assert boot.main(["unlock", "off"]) == 0
+    password_only(box)
+
+
+@pytest.mark.parametrize("flags,setup,says", [
+    ([], lambda b: b.linger.touch(), "was already on"),
+    (["--no-linger"], lambda b: None, "not changed (off, or the login hook is not installed"),
+    ([], lambda b: b.rootfs.joinpath("none").touch() or boot.main(["uninstall"]), "not changed (off, or the login hook is not installed"),
+    ([], lambda b: None, "turned on"),
+])
+def test_the_success_line_tells_the_truth_about_linger(box, capsys, flags, setup, says):
+    setup(box)
+    capsys.readouterr()
+    assert boot.main(["unlock", "on", "--yes", *flags]) == 0
+    assert says in capsys.readouterr().out
+
+
+def test_an_unreadable_record_is_reported_not_taken_for_none(box, capsys):
+    boot.home().mkdir(parents=True, exist_ok=True)
+    unlock.state_file().write_text("{ not json")
+    assert boot.main(["unlock", "off"]) == 1
+    assert "unlock.json" in capsys.readouterr().err
+    assert boot.main(["unlock", "on", "--yes"]) == 1
+
+
+def test_an_unreadable_boot_folder_is_said(box, monkeypatch, capsys):
+    real = unlock.Path.is_file
+
+    def is_file(self):
+        if self.name == "initramfs-linux.img":
+            raise PermissionError(13, "Permission denied")
+        return real(self)
+
+    monkeypatch.setattr(unlock.Path, "is_file", is_file)
+    assert boot.main(["unlock", "on", "--yes"]) == 1
+    assert "cannot read" in capsys.readouterr().err and box.sudos() == []
+
+
 def test_a_rollback_that_fails_says_it_is_not_back(box, capsys):
-    box.fails("aurora-sep-cryptenroll.--test", "mv.2")  # the key test fails, and so does putting the old image back
+    box.fails("aurora-sep-cryptenroll.--test", "mv.2")  # (mv.1 is the swap)  # the key test fails, and so does putting the old image back
     assert boot.main(["unlock", "on", "--yes"]) == 1
     assert "NOT undone" in capsys.readouterr().err
     assert unlock.state_file().exists()  # `off` can try again

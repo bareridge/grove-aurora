@@ -51,10 +51,19 @@ def state_file() -> Path:
 
 
 def load() -> dict | None:
+    """The record of what `on` changed, None when there is none; an unreadable one is an error, not "nothing changed"."""
     try:
-        return json.loads(state_file().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        text = state_file().read_text(encoding="utf-8")
+    except FileNotFoundError:
         return None
+    except OSError as e:
+        raise boot.BootError(f"cannot read {state_file()} ({e.strerror or e}): look at what `on` changed by hand.") from None
+    try:
+        state = json.loads(text)
+        state["backend"], state["device"], state["image"]  # the keys undo needs
+        return state
+    except (ValueError, KeyError, TypeError):
+        raise boot.BootError(f"{state_file()} is not a record this can read: look at what `on` changed by hand (the image and its .grove-aurora-old, the key, linger), then remove it.") from None
 
 
 def save(state: dict) -> None:
@@ -236,7 +245,11 @@ def cmd_on(args) -> int:
         raise boot.BootError("already on (or a try left state behind): `grove boot unlock off` first.")
     backend, device, _ = backend_for()
     image = image_plan(backend)
-    if not image.is_file():
+    try:
+        found = image.is_file()
+    except OSError as e:
+        raise boot.BootError(f"cannot read {image} ({e.strerror or e}).") from None
+    if not found:
         raise boot.BootError(f"no boot image {image}.")
     print(GIVES_UP)
     if not args.yes:
@@ -250,9 +263,13 @@ def cmd_on(args) -> int:
         theirs = key_present(backend, device)  # a key already there is not ours: not enrolled again, never removed by `off`
     except Step as e:
         raise boot.BootError(f"{e}: nothing was changed.") from None
-    linger_wanted = preflight.check_linger()["status"] == preflight.WARN and not args.no_linger
+    except KeyboardInterrupt:
+        raise boot.BootError("interrupted: nothing was changed.") from None
+    linger = preflight.check_linger()["status"]
+    linger_wanted = linger == preflight.WARN and not args.no_linger
     state = {"backend": backend, "device": device, "image": str(image), "started": time.strftime("%Y-%m-%d %H:%M:%S"),
              "image_replaced": False, "old_kept": False, "new_copied": False, "image_sha": "", "key": "", "linger": "", "theirs": theirs}
+    boot.home().mkdir(parents=True, exist_ok=True)
     side = Path(tempfile.mkdtemp(prefix="unlock-", dir=boot.home()))
     new = side / image.name
     try:
@@ -262,13 +279,18 @@ def cmd_on(args) -> int:
             raise Step(f"the new boot image does not hold {be['marker']}")
         # 2. from here something changes: recorded first, so `off` can undo it.
         save(state)
-        sudo("cp", "-p", str(image), str(image) + OLD_SUFFIX)
+        # Every step is recorded BEFORE it runs, and `undo` copes with a step that did not (fully) happen:
+        # a copy that fails half way, or a Ctrl-C just before or after a step, leaves nothing the record does not name.
         state["old_kept"] = True
-        state["new_copied"] = True  # set first: a copy that fails half way leaves a file behind
+        save(state)
+        sudo("cp", "-p", str(image), str(image) + OLD_SUFFIX)
+        state["new_copied"] = True
         save(state)
         sudo("cp", str(new), str(image) + ".new")
+        state["image_replaced"] = True  # undo puts the old image back (a no-op swap when the mv never ran)
+        save(state)
         sudo("mv", str(image) + ".new", str(image))
-        state["new_copied"], state["image_replaced"] = False, True
+        state["new_copied"] = False
         save(state)
         state["image_sha"] = sudo("sha256sum", str(image)).split()[0]
         save(state)
@@ -284,9 +306,9 @@ def cmd_on(args) -> int:
         sudo(*be["test"](device))
         if linger_wanted:
             user = preflight.pwd.getpwuid(os.getuid()).pw_name
-            sudo("loginctl", "enable-linger", user)
             state["linger"] = user
             save(state)
+            sudo("loginctl", "enable-linger", user)
     except (Step, KeyboardInterrupt) as e:
         print(f"grove boot unlock: {'interrupted' if isinstance(e, KeyboardInterrupt) else e}; undoing what it changed.", file=sys.stderr)
         try:
@@ -301,7 +323,7 @@ def cmd_on(args) -> int:
         return 1
     finally:
         shutil.rmtree(side, ignore_errors=True)
-    print(f"On ({backend}). The key opened the volume. A real reboot has not been tried yet: have the passphrase to hand for the first one. Lingering: {'turned on' if state['linger'] else 'was already on' if not linger_wanted else 'not changed'}.")
+    print(f"On ({backend}). The key opened the volume. A real reboot has not been tried yet: have the passphrase to hand for the first one. Lingering: {'turned on' if state['linger'] else 'was already on' if linger == preflight.PASS else 'not changed (off, or the login hook is not installed as a systemd unit)'}.")
     return 0
 
 
