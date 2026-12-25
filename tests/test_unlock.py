@@ -189,3 +189,11 @@ def test_preflight_names_the_command(box):
     set_root(box, "/dev/mapper/cryptroot", LUKS, "cryptroot UUID=abc none luks\n")
     (box.rootfs / "usr/share/initramfs-tools/hooks/aurora-sep").unlink()
     assert "grove boot unlock" in preflight.check_root_encryption()["detail"]
+
+
+def test_tpm2_on_a_data_volume_does_not_let_on_go_ahead(box, capsys):
+    set_root(box, "/dev/mapper/cryptroot", LUKS, "cryptroot UUID=abc none luks\ncryptdata UUID=def none luks,tpm2-device=auto\n")
+    (box.rootfs / "usr/share/initramfs-tools/hooks/aurora-sep").unlink()
+    (box.bin / "aurora-sep-cryptenroll").unlink()
+    assert boot.main(["unlock", "on", "--yes"]) == 1
+    assert box.sudos() == []

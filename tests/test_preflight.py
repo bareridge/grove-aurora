@@ -249,7 +249,40 @@ def test_linger_passes(ok):
     assert by_name()["linger"]["status"] == "pass"
 
 
-def test_new_checks_run_nothing(ok):
-    before = len(ok.calls("systemctl.log"))
+def test_new_checks_run_nothing(ok, monkeypatch):
+    def no(*a, **k):
+        raise AssertionError(f"started a process: {a}")
+
+    monkeypatch.setattr(preflight.subprocess, "run", no)
+    set_root(ok, "/dev/mapper/cryptroot", LUKS, "cryptroot UUID=abc none luks\n")
     preflight.check_root_encryption(), preflight.check_linger()
-    assert not any("loginctl" in c or "cryptsetup" in c for c in ok.calls("systemctl.log")[before:])
+
+
+def test_commented_tpm2_line_does_not_count(ok):
+    set_root(ok, "/dev/mapper/cryptroot", LUKS, "#cryptroot UUID=abc none luks,tpm2-device=auto\ncryptroot UUID=abc none luks\n")
+    assert by_name()["root-encryption"]["status"] == "warn"
+
+
+def test_tpm2_data_volume_does_not_count(ok):
+    set_root(ok, "/dev/mapper/cryptroot", LUKS, "cryptroot UUID=abc none luks\ncryptdata UUID=def none luks,tpm2-device=auto\n")
+    assert by_name()["root-encryption"]["status"] == "warn"
+
+
+def test_tpm2_on_the_roots_own_line_counts_under_lvm(ok):
+    luks = {**LUKS, "dm-1": ("vg-root", "LVM-xyz", ["dm-0"])}
+    set_root(ok, "/dev/mapper/vg-root", luks, "cryptdata UUID=def none luks\ncryptroot UUID=abc none luks,tpm2-device=auto\n")
+    assert by_name()["root-encryption"]["status"] == "pass"
+
+
+def test_unreadable_crypttab_says_so(ok):
+    set_root(ok, "/dev/mapper/cryptroot", LUKS)
+    (ok.rootfs / "etc/crypttab").unlink(missing_ok=True)
+    c = by_name()["root-encryption"]
+    assert c["status"] == "warn" and "could not be read" in c["detail"]
+
+
+@pytest.mark.parametrize("source", ["/dev/root", "overlay", "/dev/mapper/not-listed"])
+def test_an_unrecognised_root_is_unknown_not_unencrypted(ok, source):
+    set_root(ok, source)
+    c = by_name()["root-encryption"]
+    assert c["status"] == "warn" and "unknown" in c["detail"]

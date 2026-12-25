@@ -75,13 +75,17 @@ def backend_for() -> tuple[str, str]:
     if not preflight.linux():
         raise boot.BootError("unlock is for Linux.")
     dev = preflight._root_device()
-    backing = preflight.luks_backing(dev) if dev else None
+    backing = preflight.luks_backing(dev) if dev and dev != "?" else None
     if not backing:
         raise boot.BootError("the root volume is not LUKS-encrypted (or cannot be read): nothing to unlock.")
     if preflight.aurora_hook() and shutil.which(BACKENDS["aurora"]["tool"]):
         return "aurora", f"/dev/{backing}"
     if shutil.which(BACKENDS["tpm2"]["tool"]):
-        if not preflight.crypttab_tpm2():
+        try:
+            crypttab = (preflight.root_fs() / "etc" / "crypttab").read_text()
+        except OSError:
+            crypttab = ""
+        if not preflight.crypttab_tpm2(preflight._luks_name(dev), crypttab):
             raise boot.BootError("add tpm2-device=auto to the root's line in /etc/crypttab first (grove does not edit it), then run this again.")
         return "tpm2", f"/dev/{backing}"
     raise boot.BootError("no way to enrol a key here: neither aurora-sep (aurora-sep-luks) nor systemd-cryptenroll is installed.")
