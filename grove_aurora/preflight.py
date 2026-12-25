@@ -172,7 +172,8 @@ def crypttab_tpm2(mapping: str, text: str) -> bool:
 
 
 def aurora_hook() -> bool:
-    return any((root_fs() / d / "initramfs-tools/hooks/aurora-sep").exists() for d in ("usr/share", "etc"))
+    return any((root_fs() / d).exists() for d in ("usr/share/initramfs-tools/hooks/aurora-sep", "etc/initramfs-tools/hooks/aurora-sep",
+                                                   "usr/lib/initcpio/install/aurora-sep", "etc/initcpio/install/aurora-sep"))
 
 
 def check_root_encryption() -> dict:
