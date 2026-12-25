@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import getpass
 import json
 import sys
 
@@ -24,7 +25,32 @@ def ok(lab, tmp_path, monkeypatch):
     monkeypatch.setattr(boot, "network_up", lambda: True)
     monkeypatch.setattr(preflight.shutil, "disk_usage", lambda p: type("U", (), {"free": 50 << 30})())
     lab.sysroot = sysroot
+    lab.rootfs = tmp_path / "rootfs"
+    set_root(lab, "/dev/sda2")
+    (lab.rootfs / "var/lib/systemd/linger").mkdir(parents=True)
+    (lab.rootfs / "var/lib/systemd/linger" / getpass.getuser()).touch()
     return lab
+
+
+def set_root(lab, source, luks=None, crypttab=None, hook=False):
+    """The root mount, with /sys/class/block/<dm>/dm/{name,uuid} for each device-mapper device in `luks` ({dm: (name, uuid, slaves)})."""
+    (lab.rootfs / "proc").mkdir(parents=True, exist_ok=True)
+    (lab.rootfs / "proc/mounts").write_text(f"{source} / ext4 rw 0 0\nproc /proc proc rw 0 0\n")
+    for dm, (name, uuid, slaves) in (luks or {}).items():
+        d = lab.sysroot / "class/block" / dm
+        (d / "dm").mkdir(parents=True, exist_ok=True)
+        (d / "dm/name").write_text(name + "\n")
+        (d / "dm/uuid").write_text(uuid + "\n")
+        (d / "slaves").mkdir(exist_ok=True)
+        for s in slaves:
+            (d / "slaves" / s).mkdir()
+            (lab.sysroot / "class/block" / s).mkdir(exist_ok=True)
+    (lab.rootfs / "etc").mkdir(exist_ok=True)
+    if crypttab is not None:
+        (lab.rootfs / "etc/crypttab").write_text(crypttab)
+    if hook:
+        (lab.rootfs / "usr/share/initramfs-tools/hooks").mkdir(parents=True, exist_ok=True)
+        (lab.rootfs / "usr/share/initramfs-tools/hooks/aurora-sep").write_text("#!/bin/sh\n")
 
 
 def by_name(capsys=None):
@@ -172,3 +198,91 @@ def test_macos_skips_the_linux_only_checks(ok, monkeypatch, capsys):
     assert boot.main(["preflight"]) == 0
     out = capsys.readouterr().out
     assert "n/a" in out and "not applicable here" in out
+
+
+LUKS = {"dm-0": ("cryptroot", "CRYPT-LUKS2-abc-cryptroot", ["sda2"])}
+
+
+def test_plain_root_passes(ok):
+    c = by_name()["root-encryption"]
+    assert c["status"] == "pass" and "not encrypted" in c["detail"]
+
+
+def test_encrypted_root_with_a_passphrase_warns(ok):
+    set_root(ok, "/dev/mapper/cryptroot", LUKS, "cryptroot UUID=abc none luks\n")
+    c = by_name()["root-encryption"]
+    assert c["status"] == "warn" and "wait for a person" in c["detail"]
+    assert boot.main(["preflight"]) == 0  # a warn, not a fail: nothing that worked before refuses
+
+
+def test_lvm_on_luks_is_encrypted(ok):
+    luks = {**LUKS, "dm-1": ("vg-root", "LVM-xyz", ["dm-0"])}
+    set_root(ok, "/dev/mapper/vg-root", luks, "cryptroot UUID=abc none luks\n")
+    assert by_name()["root-encryption"]["status"] == "warn"
+
+
+def test_tpm2_in_crypttab_opens_by_itself(ok):
+    set_root(ok, "/dev/mapper/cryptroot", LUKS, "cryptroot UUID=abc none luks,tpm2-device=auto\n")
+    c = by_name()["root-encryption"]
+    assert c["status"] == "pass" and "tpm2" in c["detail"]
+
+
+def test_aurora_hook_opens_by_itself(ok):
+    set_root(ok, "/dev/mapper/cryptroot", LUKS, "cryptroot UUID=abc none luks\n", hook=True)
+    c = by_name()["root-encryption"]
+    assert c["status"] == "pass" and "aurora-sep" in c["detail"]
+
+
+def test_unreadable_mounts_warns(ok):
+    (ok.rootfs / "proc/mounts").unlink()
+    assert by_name()["root-encryption"]["status"] == "warn"
+
+
+def test_no_linger_warns(ok):
+    (ok.rootfs / "var/lib/systemd/linger" / getpass.getuser()).unlink()
+    c = by_name()["linger"]
+    assert c["status"] == "warn" and "login" in c["detail"]
+    assert boot.main(["preflight"]) == 0
+
+
+def test_linger_passes(ok):
+    assert by_name()["linger"]["status"] == "pass"
+
+
+def test_new_checks_run_nothing(ok, monkeypatch):
+    def no(*a, **k):
+        raise AssertionError(f"started a process: {a}")
+
+    monkeypatch.setattr(preflight.subprocess, "run", no)
+    set_root(ok, "/dev/mapper/cryptroot", LUKS, "cryptroot UUID=abc none luks\n")
+    preflight.check_root_encryption(), preflight.check_linger()
+
+
+def test_commented_tpm2_line_does_not_count(ok):
+    set_root(ok, "/dev/mapper/cryptroot", LUKS, "#cryptroot UUID=abc none luks,tpm2-device=auto\ncryptroot UUID=abc none luks\n")
+    assert by_name()["root-encryption"]["status"] == "warn"
+
+
+def test_tpm2_data_volume_does_not_count(ok):
+    set_root(ok, "/dev/mapper/cryptroot", LUKS, "cryptroot UUID=abc none luks\ncryptdata UUID=def none luks,tpm2-device=auto\n")
+    assert by_name()["root-encryption"]["status"] == "warn"
+
+
+def test_tpm2_on_the_roots_own_line_counts_under_lvm(ok):
+    luks = {**LUKS, "dm-1": ("vg-root", "LVM-xyz", ["dm-0"])}
+    set_root(ok, "/dev/mapper/vg-root", luks, "cryptdata UUID=def none luks\ncryptroot UUID=abc none luks,tpm2-device=auto\n")
+    assert by_name()["root-encryption"]["status"] == "pass"
+
+
+def test_unreadable_crypttab_says_so(ok):
+    set_root(ok, "/dev/mapper/cryptroot", LUKS)
+    (ok.rootfs / "etc/crypttab").unlink(missing_ok=True)
+    c = by_name()["root-encryption"]
+    assert c["status"] == "warn" and "could not be read" in c["detail"]
+
+
+@pytest.mark.parametrize("source", ["/dev/root", "overlay", "/dev/mapper/not-listed"])
+def test_an_unrecognised_root_is_unknown_not_unencrypted(ok, source):
+    set_root(ok, source)
+    c = by_name()["root-encryption"]
+    assert c["status"] == "warn" and "unknown" in c["detail"]

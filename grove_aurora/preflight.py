@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,11 @@ def check(name: str, status: str, detail: str) -> dict:
 def sys_root() -> Path:
     """Where /sys is (GROVE_AURORA_SYS stands in for it, tests)."""
     return Path(os.environ.get("GROVE_AURORA_SYS") or "/sys")
+
+
+def root_fs() -> Path:
+    """Where / is for the files read below (GROVE_AURORA_ROOTFS stands in for it, tests)."""
+    return Path(os.environ.get("GROVE_AURORA_ROOTFS") or "/")
 
 
 def _systemctl(*args: str) -> subprocess.CompletedProcess | None:
@@ -100,6 +106,94 @@ def check_systemd_watchdog() -> list[dict]:
         else:
             out.append(check(name, PASS, f"{key}={usec / 1e6:g}s"))
     return out
+
+
+def _luks_name(dev: str, seen: set | None = None) -> str | None:
+    """The mapping name (dm/name, as in /etc/crypttab) of the LUKS volume the device-mapper device `dev` (dm-N) is or sits on, else None."""
+    seen = seen or set()
+    if dev in seen:
+        return None
+    seen.add(dev)
+    d = sys_root() / "class" / "block" / dev
+    try:
+        if (d / "dm" / "uuid").read_text().startswith("CRYPT-LUKS"):
+            return (d / "dm" / "name").read_text().strip() or None
+    except OSError:
+        pass
+    return next(filter(None, (_luks_name(s.name, seen) for s in sorted((d / "slaves").glob("*")))), None)
+
+
+def _root_device() -> str | None:
+    """The dm-N the root is mounted from; '' when it is a plain disk or partition; '?' when it is none of the
+    kinds recognised (/dev/root, an overlay, a mapper name /sys does not list); None when /proc/mounts cannot be read."""
+    try:
+        mounts = (root_fs() / "proc" / "mounts").read_text().splitlines()
+    except OSError:
+        return None
+    src = next((m.split()[0] for m in mounts if m.split()[1:2] == ["/"]), "")
+    if src.startswith("/dev/dm-"):
+        return src[5:]
+    if src.startswith("/dev/mapper/"):
+        try:
+            for name in (sys_root() / "class" / "block").glob("dm-*/dm/name"):
+                if name.read_text().strip() == src[12:]:
+                    return name.parent.parent.name
+        except OSError:
+            pass
+        return "?"
+    return "" if src.startswith("/dev/") and src != "/dev/root" else "?"
+
+
+def crypttab_tpm2(mapping: str, text: str) -> bool:
+    """Whether the crypttab `text` has a line, not a comment, for `mapping` whose options (4th field) name tpm2-device."""
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) >= 4 and not f[0].startswith("#") and f[0] == mapping and "tpm2-device" in f[3]:
+            return True
+    return False
+
+
+def aurora_hook() -> bool:
+    return any((root_fs() / d / "initramfs-tools/hooks/aurora-sep").exists() for d in ("usr/share", "etc"))
+
+
+def check_root_encryption() -> dict:
+    """Whether the root volume is LUKS, and whether this machine can open it at boot without a person. Reads
+    /proc/mounts, /sys and /etc/crypttab only: a keyslot itself cannot be read without root, so what opens
+    the volume is judged from the root's own crypttab line and the Aurora initramfs hook."""
+    name = "root-encryption"
+    if not linux():
+        return check(name, SKIP, f"not applicable on {sys.platform}")
+    dev = _root_device()
+    if dev is None:
+        return check(name, WARN, "cannot read /proc/mounts, so whether the root volume is encrypted is unknown")
+    if dev == "?":
+        return check(name, WARN, "unknown: the root is not a device this check recognises, so whether it is encrypted is not known")
+    if not dev:
+        return check(name, PASS, "the root volume is not encrypted")
+    mapping = _luks_name(dev)
+    if not mapping:
+        return check(name, PASS, "the root volume is not encrypted")
+    try:
+        crypttab = (root_fs() / "etc" / "crypttab").read_text()
+    except OSError:
+        crypttab = None
+    if crypttab is not None and crypttab_tpm2(mapping, crypttab):
+        return check(name, PASS, f"encrypted; /etc/crypttab opens {mapping} with tpm2")
+    if aurora_hook():
+        return check(name, PASS, "encrypted; the aurora-sep initramfs hook is installed (whether a keyslot is enrolled cannot be read without root)")
+    why = "" if crypttab is not None else " (/etc/crypttab could not be read)"
+    return check(name, WARN, f"encrypted, and nothing here opens it at boot{why}: an unattended boot stops at the disk password, so the plan will wait for a person")
+
+
+def check_linger() -> dict:
+    """The resume hook is a user service: after a boot with nobody logged in it runs only with lingering on."""
+    if not linux() or hook.status()["method"] != "systemd":
+        return check("linger", SKIP, "not applicable: the hook does not run as a systemd user service here")
+    user = pwd.getpwuid(os.getuid()).pw_name
+    if (root_fs() / "var/lib/systemd/linger" / user).exists():
+        return check("linger", PASS, f"on for {user}")
+    return check("linger", WARN, f"off for {user}: after a reboot nobody logs in, so the resume hook does not run (loginctl enable-linger)")
 
 
 def check_network() -> dict:
@@ -175,6 +269,8 @@ def run_checks(worktree: Path | None, quick: bool = False) -> list[dict]:
         check_watchdog_device(),
         *check_systemd_watchdog(),
         check_network(),
+        check_root_encryption(),
+        check_linger(),
         *([] if quick else [check_herdr()]),
         check_space(),
         *check_crash_loop(),
