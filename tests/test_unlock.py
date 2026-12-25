@@ -128,7 +128,8 @@ def password_only(box, key="aurora-sep"):
 
 def test_status_is_read_only_and_off(box, capsys):
     assert boot.main(["unlock", "status"]) == 0
-    assert "password only" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "not turned on by grove" in out and "cryptsetup luksDump /dev/sda2" in out and "password only" not in out
     assert box.sudos() == []
 
 
@@ -230,6 +231,23 @@ def test_hooks_are_never_edited(box):
     assert (box.rootfs / "etc/mkinitcpio.conf").read_text() == before
 
 
+def test_hooks_plus_equals_appends_in_file_order(box):
+    hooks(box, "HOOKS=(base systemd autodetect)")
+    (box.rootfs / "etc/mkinitcpio.conf.d").mkdir()
+    (box.rootfs / "etc/mkinitcpio.conf.d/aurora.conf").write_text("HOOKS+=(aurora-sep)\nHOOKS+=(sd-encrypt block)\n")
+    assert unlock.mkinitcpio_hooks() == ["base", "systemd", "autodetect", "aurora-sep", "sd-encrypt", "block"]
+    assert boot.main(["unlock", "on", "--yes"]) == 0
+    # an append in the wrong order is still refused
+    boot.main(["unlock", "off"])
+    (box.rootfs / "etc/mkinitcpio.conf.d/aurora.conf").write_text("HOOKS+=(sd-encrypt aurora-sep)\n")
+    assert boot.main(["unlock", "on", "--yes"]) == 1
+
+
+def test_the_success_line_says_no_real_reboot_was_tried(box, capsys):
+    assert boot.main(["unlock", "on", "--yes"]) == 0
+    assert "real reboot has not been tried" in capsys.readouterr().out
+
+
 def test_the_last_hooks_line_in_conf_d_wins(box):
     hooks(box, "HOOKS=(base udev)")
     (box.rootfs / "etc/mkinitcpio.conf.d").mkdir()
@@ -287,7 +305,7 @@ def test_a_failed_enrol_that_left_a_key_is_not_called_password_only(box, capsys)
     (box.fake / "partial.aurora-sep-cryptenroll.enrol").write_text("")
     assert boot.main(["unlock", "on", "--yes"]) == 1
     err = capsys.readouterr().err
-    assert "NOT back to password only" in err and "key" in err
+    assert "NOT undone" in err and "key" in err
     assert box.key.exists() and unlock.state_file().exists()  # the record stays, so `off` can finish it
     (box.fake / "fail.aurora-sep-cryptenroll.--remove").unlink()
     assert boot.main(["unlock", "off"]) == 0
@@ -306,12 +324,12 @@ def test_when_it_cannot_tell_whether_a_key_is_left_it_does_not_say_password_only
     (box.fake / "fail.cryptsetup.luksDump.2").write_text("")  # the header read after the failed enrol
     (box.fake / "fail.cryptsetup.2").write_text("")
     assert boot.main(["unlock", "on", "--yes"]) == 1
-    assert "NOT back to password only" in capsys.readouterr().err and unlock.state_file().exists()
+    assert "NOT undone" in capsys.readouterr().err and unlock.state_file().exists()
 
 
 # 3. a key that was there before is not ours
 @pytest.mark.parametrize("backend", ["aurora", "tpm2"])
-def test_an_existing_key_is_not_enrolled_again_and_off_leaves_it(box, backend):
+def test_an_existing_key_is_not_enrolled_again_and_off_leaves_it(box, capsys, backend):
     token = "aurora-sep"
     if backend == "tpm2":
         set_root(box, "/dev/mapper/cryptroot", LUKS, "cryptroot UUID=abc none luks,tpm2-device=auto\n")
@@ -321,9 +339,28 @@ def test_an_existing_key_is_not_enrolled_again_and_off_leaves_it(box, backend):
     (box.fake / f"key.{token}").write_text("theirs")
     assert boot.main(["unlock", "on", "--yes"]) == 0
     assert not any(c.startswith(("aurora-sep-cryptenroll /dev", "systemd-cryptenroll")) for c in box.calls("tools.log"))
+    capsys.readouterr()
     assert boot.main(["unlock", "off"]) == 0
     assert (box.fake / f"key.{token}").read_text() == "theirs"
     assert box.image.read_text() == "OLD IMAGE"
+    out = capsys.readouterr().out
+    assert f"a key ({backend}) that was there before still opens this disk" in out and "Password only" not in out
+
+
+@pytest.mark.parametrize("fail", ["mv", "aurora-sep-cryptenroll.--test"])
+def test_a_failed_on_with_their_key_does_not_claim_password_only(box, capsys, fail):
+    box.fake.joinpath("key.aurora-sep").write_text("theirs")
+    box.fails(fail)
+    assert boot.main(["unlock", "on", "--yes"]) == 1
+    err = capsys.readouterr().err
+    assert "a key (aurora) that was there before still opens this disk" in err and "back to password only" not in err
+    assert box.fake.joinpath("key.aurora-sep").read_text() == "theirs" and box.image.read_text() == "OLD IMAGE"
+
+
+def test_off_with_no_record_claims_nothing(box, capsys):
+    assert boot.main(["unlock", "off"]) == 0
+    out = capsys.readouterr().out
+    assert "grove has changed nothing" in out and "assword only" not in out
 
 
 def test_an_unreadable_header_stops_before_anything_changes(box, capsys):
@@ -369,7 +406,7 @@ def test_ctrl_c_rolls_back(box, monkeypatch, capsys, at):
 def test_a_rollback_that_fails_says_it_is_not_back(box, capsys):
     box.fails("aurora-sep-cryptenroll.--test", "mv.2")  # the key test fails, and so does putting the old image back
     assert boot.main(["unlock", "on", "--yes"]) == 1
-    assert "NOT back to password only" in capsys.readouterr().err
+    assert "NOT undone" in capsys.readouterr().err
     assert unlock.state_file().exists()  # `off` can try again
     (box.fake / "fail.mv.2").unlink()
     (box.fake / "fail.aurora-sep-cryptenroll.--test").unlink()

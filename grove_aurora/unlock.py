@@ -125,13 +125,14 @@ def backend_for() -> tuple[str, str, str]:
 
 
 def mkinitcpio_hooks() -> list[str]:
-    """The HOOKS of mkinitcpio's configuration: the last HOOKS=(...) of /etc/mkinitcpio.conf, then mkinitcpio.conf.d/*.conf."""
+    """The HOOKS of mkinitcpio's configuration, in file order: /etc/mkinitcpio.conf, then mkinitcpio.conf.d/*.conf;
+    HOOKS=(...) replaces what came before, HOOKS+=(...) appends to it."""
     files = [preflight.root_fs() / "etc/mkinitcpio.conf", *sorted((preflight.root_fs() / "etc/mkinitcpio.conf.d").glob("*.conf"))]
     found: list[str] = []
     for f in files:
         try:
-            for m in re.finditer(r"^\s*HOOKS=\(([^)]*)\)", f.read_text(), re.M):
-                found = m.group(1).split()
+            for m in re.finditer(r"^\s*HOOKS(\+?)=\(([^)]*)\)", f.read_text(), re.M):
+                found = [*found, *m.group(2).split()] if m.group(1) else m.group(2).split()
         except OSError:
             pass
     return found
@@ -164,6 +165,13 @@ def image_plan(backend: str) -> Path:
 
 
 # --- undo ---------------------------------------------------------------------------------------
+
+def undone(state: dict) -> str:
+    """What is true once everything grove changed is undone: password only, unless a key of this kind was there before."""
+    if state.get("theirs"):
+        return f"what grove changed is undone; a key ({state['backend']}) that was there before still opens this disk"
+    return "back to password only"
+
 
 def undo(state: dict) -> list[str]:
     """Put back what `state` says was changed, newest first; each step is tried whatever the others did.
@@ -244,7 +252,7 @@ def cmd_on(args) -> int:
         raise boot.BootError(f"{e}: nothing was changed.") from None
     linger_wanted = preflight.check_linger()["status"] == preflight.WARN and not args.no_linger
     state = {"backend": backend, "device": device, "image": str(image), "started": time.strftime("%Y-%m-%d %H:%M:%S"),
-             "image_replaced": False, "old_kept": False, "new_copied": False, "image_sha": "", "key": "", "linger": ""}
+             "image_replaced": False, "old_kept": False, "new_copied": False, "image_sha": "", "key": "", "linger": "", "theirs": theirs}
     side = Path(tempfile.mkdtemp(prefix="unlock-", dir=boot.home()))
     new = side / image.name
     try:
@@ -280,33 +288,33 @@ def cmd_on(args) -> int:
             state["linger"] = user
             save(state)
     except (Step, KeyboardInterrupt) as e:
-        print(f"grove boot unlock: {'interrupted' if isinstance(e, KeyboardInterrupt) else e}; going back to password only.", file=sys.stderr)
+        print(f"grove boot unlock: {'interrupted' if isinstance(e, KeyboardInterrupt) else e}; undoing what it changed.", file=sys.stderr)
         try:
             bad = undo(state) if state_file().exists() else []
         except KeyboardInterrupt:
             bad = ["interrupted again while undoing"]
             save(state)
         if bad:
-            print(f"grove boot unlock: NOT back to password only: {'; '.join(bad)}. Run `grove boot unlock off` once that is fixed.", file=sys.stderr)
+            print(f"grove boot unlock: NOT undone: {'; '.join(bad)}. Run `grove boot unlock off` once that is fixed.", file=sys.stderr)
         else:
-            print("grove boot unlock: back to password only.", file=sys.stderr)
+            print(f"grove boot unlock: {undone(state)}.", file=sys.stderr)
         return 1
     finally:
         shutil.rmtree(side, ignore_errors=True)
-    print(f"On ({backend}). The key opened the volume. Lingering: {'turned on' if state['linger'] else 'was already on' if not linger_wanted else 'not changed'}.")
+    print(f"On ({backend}). The key opened the volume. A real reboot has not been tried yet: have the passphrase to hand for the first one. Lingering: {'turned on' if state['linger'] else 'was already on' if not linger_wanted else 'not changed'}.")
     return 0
 
 
 def cmd_off(args) -> int:
     state = load()
     if not state:
-        print("Nothing to undo: password only.")
+        print("Nothing to undo: grove has changed nothing.")
         return 0
     bad = undo(state)
     if bad:
-        print(f"grove boot unlock: NOT back to password only: {'; '.join(bad)}", file=sys.stderr)
+        print(f"grove boot unlock: NOT undone: {'; '.join(bad)}", file=sys.stderr)
         return 1
-    print("Off: what `on` changed is back as it was. Password only.")
+    print(f"Off: what `on` changed is back as it was ({undone(state)}).")
     return 0
 
 
@@ -315,7 +323,10 @@ def cmd_status(args) -> int:
     if state:
         print(f"unlock: on ({state['backend']} on {state['device']}, since {state['started']})")
     else:
-        print("unlock: off (password only)")
+        dev = preflight._root_device()
+        backing = preflight.luks_backing(dev) if dev and dev != "?" else None
+        shows = f"sudo cryptsetup luksDump /dev/{backing}" if backing else "sudo cryptsetup luksDump <the root's LUKS device>"
+        print(f"unlock: not turned on by grove (a key from before, or from another tool, may still open the disk: `{shows}` lists the tokens)")
     enc = preflight.check_root_encryption()
     print(f"{enc['name']}: {enc['detail']}")
     lg = preflight.check_linger()
