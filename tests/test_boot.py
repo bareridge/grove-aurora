@@ -611,7 +611,7 @@ def test_a_fast_turn_already_over_is_told_from_an_unsent_line_by_the_input_box(l
     snap(lab, 0)
     lab.touch("snap_typed.json", shown(lab, "done"))
     # the screen shows the token in the scrollback, a fresh empty prompt after it
-    monkeypatch.setattr(boot, "screen_read", lambda pid, tok: (1, False))
+    monkeypatch.setattr(boot, "screen_read", lambda pid, tok, agent=None: (1, False))
     assert go(lab, monkeypatch, "--prompt", "go") == 0
     assert fired(lab)["result"] == "delivered" and "scrollback" in fired(lab)["detail"] and not enters(lab)
 

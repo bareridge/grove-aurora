@@ -69,6 +69,10 @@ if a[:2] == ["pane", "read"]:
             if n > 0: open(os.path.join(d, flag), "w").write(str(n - 1)); print("pane not found", file=sys.stderr); sys.exit(1)
     if has("pane.txt"): sys.stdout.write(open(os.path.join(d, "pane.txt")).read())
     sys.exit(0)
+if a[:2] == ["agent", "prompt"]:  # herdr types the line and presses Enter
+    if has("prompt_fail"): os.remove(os.path.join(d, "prompt_fail")); print("agent is not ready", file=sys.stderr); sys.exit(1)
+    open(os.path.join(d, "pane.txt"), "a").write((open(os.path.join(d, "typed_as")).read() if has("typed_as") else "{{}}").format(a[3]) + "\\n")
+    sys.exit(0)
 sys.exit(64)
 """
 
