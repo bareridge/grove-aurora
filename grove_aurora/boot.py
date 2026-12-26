@@ -278,6 +278,34 @@ def own_session() -> str:
     return ""
 
 
+def pane_target(pane_id: str) -> dict:
+    """What `arm --pane` records: the agent conversation in a herdr pane, wherever it works (a launcher or a
+    desk is in no worktree). herdr brings the conversation back itself; it is found again by its session, so
+    another agent that has the pane by then never gets the prompt."""
+    pane_id = pane_id or os.environ.get("HERDR_PANE_ID", "")
+    if not pane_id:
+        raise BootError("--pane: not inside a herdr pane; name one (--pane <id>).")
+    snap = herdr_snapshot()
+    if snap is None:
+        raise BootError("--pane: herdr does not answer.")
+    pane = next((p for p in snap.get("panes", []) if p.get("pane_id") == pane_id), None)
+    if pane is None:
+        raise BootError(f"--pane: herdr has no pane {pane_id}.")
+    session = str((pane.get("agent_session") or {}).get("value") or "")
+    if not pane.get("agent") or not session:
+        raise BootError(f"--pane: herdr knows no agent session in {pane_id}, so it could not be found again after a reboot.")
+    label = next((w.get("label") for w in snap.get("workspaces", []) if w.get("workspace_id") == pane.get("workspace_id")), None)
+    return {"target": "session", "repo": "herdr", "folder": str(label or pane_id), "agent": pane["agent"],
+            "session": session, "pane": pane_id, "cwd": str(pane.get("foreground_cwd") or pane.get("cwd") or "")}
+
+
+def named(state: dict) -> str:
+    """The armed target in words."""
+    if state.get("target") == "session":
+        return f"the {state.get('agent') or 'agent'} session in \"{state['folder']}\""
+    return f"{state['repo']}/{state['folder']}"
+
+
 def cmd_arm(args) -> int:
     loop = load_record()["crash_loop"]
     if loop:
@@ -285,12 +313,19 @@ def cmd_arm(args) -> int:
                         f"detected {loop['detected_at']}): not arming. See `grove boot history`; a person clears it with `grove boot clear`.")
     if (args.repo is None) != (args.folder is None):
         raise BootError("give --repo and --folder together, or neither (the worktree you are in).")
-    repo, folder = (args.repo, args.folder) if args.repo else current_worktree()
-    if not (SAFE.match(repo) and SAFE.match(folder)):
-        raise BootError(f"{repo}/{folder} is not a repo and worktree folder name.")
-    path = dev_root() / repo / folder
-    if not path.is_dir():
-        raise BootError(f"no worktree {path}.")
+    if getattr(args, "pane", None) is not None:
+        if args.repo or args.agent:
+            raise BootError("give --pane, or a worktree (--repo, --folder, --agent), not both.")
+        target = pane_target(args.pane)
+        path = Path(target["cwd"] or Path.home())
+    else:
+        repo, folder = (args.repo, args.folder) if args.repo else current_worktree()
+        if not (SAFE.match(repo) and SAFE.match(folder)):
+            raise BootError(f"{repo}/{folder} is not a repo and worktree folder name.")
+        path = dev_root() / repo / folder
+        if not path.is_dir():
+            raise BootError(f"no worktree {path}.")
+        target = {"repo": repo, "folder": folder, "agent": args.agent or recorded_agent(path), "session": own_session()}
     prompt = read_prompt(args)
     from grove_aurora import preflight  # imports this module: loaded here, not at the top
 
@@ -301,14 +336,11 @@ def cmd_arm(args) -> int:
         raise BootError(f"preflight failed ({len(bad)}): not armed. Fix it, or arm without --preflight.")
     if bad:
         print(f"Preflight would fail ({', '.join(c['name'] for c in bad)}): see `grove boot preflight`.", file=sys.stderr)
-    agent = args.agent or recorded_agent(path)
+    before = load_armed()
     state = {
-        "repo": repo,
-        "folder": folder,
+        **target,
         "branch": _git(path, "symbolic-ref", "--short", "-q", "HEAD"),
-        "agent": agent,
         "prompt": prompt,
-        "session": own_session(),
         "boot_id": boot_id(),
         "armed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
@@ -318,7 +350,12 @@ def cmd_arm(args) -> int:
         fired_file().unlink()
     except FileNotFoundError:
         pass
-    print(f"Armed {repo}/{folder}: after the next reboot it is restored and its {agent or 'agent'} gets the prompt, once.")
+    if before and named(before) != named(state):
+        print(f"This replaces what was armed: {named(before)} gets nothing (one resume can be armed at a time).", file=sys.stderr)
+    if state.get("target") == "session":
+        print(f"Armed {named(state)}: after the next reboot, once herdr has resumed it, it gets the prompt, once.")
+    else:
+        print(f"Armed {named(state)}: after the next reboot it is restored and its {state['agent'] or 'agent'} gets the prompt, once.")
     h = hook.status()
     if not h["installed"]:
         print("Nothing will run after the reboot yet: the hook is not installed (grove boot install).", file=sys.stderr)
@@ -347,7 +384,7 @@ def status_data() -> dict:
                  "hung_boot": bool(here and here.get("hung_before")), "crash_loop": rec["crash_loop"],
                  "deadman": deadman.status_summary()}
     if armed:
-        out.update({k: armed.get(k, "") for k in ("repo", "folder", "branch", "agent", "armed_at")})
+        out.update({k: armed.get(k, "") for k in ("repo", "folder", "branch", "agent", "armed_at", "target", "session")})
         out["prompt"] = armed["prompt"]
         out["rebooted"] = armed["boot_id"] != now
     return out
@@ -359,7 +396,8 @@ def cmd_status(args) -> int:
         print(json.dumps(d))
         return 0
     if d["armed"]:
-        print(f"armed: {d['repo']}/{d['folder']} ({d['branch'] or 'detached'}), agent {d['agent'] or 'as grove picks'}, since {d['armed_at']}")
+        where = named(d) if d["target"] == "session" else f"{named(d)} ({d['branch'] or 'detached'})"
+        print(f"armed: {where}, agent {d['agent'] or 'as grove picks'}, since {d['armed_at']}")
         print("  " + ("the machine has rebooted since: `grove boot run` fires" if d["rebooted"] else "no reboot since: nothing fires yet"))
         first = d["prompt"].splitlines()[0]
         print(f"  prompt: {first[:100]}{'...' if len(first) > 100 or d['prompt'] != first else ''}")
@@ -477,6 +515,7 @@ def start_herdr() -> None:
 SETTLE = 3  # polls in a row with nothing changed: herdr has finished restoring
 SETTLE_ABSENT = 5  # ... when the worktree's workspace is not there at all (a late one must not be started twice)
 RESTORE_WAIT = 180  # at most this long, in all, for herdr to finish restoring
+SESSION_WAIT = 420  # ... and for a conversation armed with --pane to be back
 
 
 def herdr_snapshot() -> dict | None:
@@ -490,7 +529,11 @@ def herdr_snapshot() -> dict | None:
 
 
 def target_agents(snap: dict, state: dict) -> tuple[bool, list[dict]]:
-    """(the worktree's herdr workspace exists, its panes that run an agent)."""
+    """(the worktree's herdr workspace exists, its panes that run an agent). Armed with --pane: the panes that
+    hold that very conversation, and nothing else."""
+    if state.get("target") == "session":
+        mine = [p for p in snap.get("panes", []) if p.get("agent") and (p.get("agent_session") or {}).get("value") == state["session"]]
+        return bool(mine), mine
     label = f"{state['folder']} ({state['repo']})"
     ids = {w.get("workspace_id") for w in snap.get("workspaces", []) if w.get("label") == label}
     return bool(ids), [p for p in snap.get("panes", []) if p.get("workspace_id") in ids and p.get("agent")]
@@ -502,7 +545,8 @@ def wait_restored(state: dict, deadline: float) -> None:
     whose state is known, or herdr's snapshot has stopped changing (nothing more is coming). A listed agent counts only once its pane's
     screen reads, the same twice in a row (GH-21). Reading the
     snapshot sends nothing. A herdr that cannot give one is not waited for (as before)."""
-    stop = min(deadline, time.monotonic() + RESTORE_WAIT)
+    whole = state.get("target") == "session"  # only herdr brings it back: nothing to fall back to, so a quiet snapshot does not end the wait
+    stop = min(deadline, time.monotonic() + (SESSION_WAIT if whole else RESTORE_WAIT))
     last, same, last_text = None, 0, None
     while True:
         snap = herdr_snapshot()
@@ -527,7 +571,7 @@ def wait_restored(state: dict, deadline: float) -> None:
         view = json.dumps([snap.get("workspaces"), snap.get("panes")], sort_keys=True, default=str)
         same = same + 1 if view == last else 0
         last = view
-        if snap.get("workspaces") and same >= (SETTLE if exists else SETTLE_ABSENT):
+        if not whole and snap.get("workspaces") and same >= (SETTLE if exists else SETTLE_ABSENT):
             log("herdr's restore has settled" + ("" if exists else ": the worktree has no workspace to restore"))
             return
         if time.monotonic() >= stop:
@@ -609,6 +653,15 @@ def _squash(text: str) -> str:
 
 
 PROMPT_MARK = "❯"  # the agent's input marker: what stands after the last one is the input box (claude's), the rest is scrollback
+AGY_BOX = re.compile(r"^[ \t]*>(?=\s|$)", re.M)  # Antigravity's: a line that starts with ">", its box being the last one
+
+
+def in_input_box(screen: str, marker: str, agent: str | None = None) -> bool | None:
+    """Whether marker stands in the agent's input box; None when the box cannot be told apart."""
+    if agent == "agy":
+        starts = [m.end() for m in AGY_BOX.finditer(screen)]
+        return marker in screen[starts[-1]:] if starts else None
+    return marker in screen.rsplit(PROMPT_MARK, 1)[1] if PROMPT_MARK in screen else None
 
 
 def pane_text(pane_id: str) -> str | None:
@@ -621,17 +674,14 @@ def pane_text(pane_id: str) -> str | None:
     return r.stdout if r.returncode == 0 else None
 
 
-def screen_read(pane_id: str, marker: str) -> tuple[int, bool | None] | None:
+def screen_read(pane_id: str, marker: str, agent: str | None = None) -> tuple[int, bool | None] | None:
     """(how many times marker is on the pane's recent screen and scrollback, whether it stands in the input
     box); None when the screen cannot be read. In the box only if it stands after the last prompt marker;
     None when the screen has no prompt marker (an agent whose box cannot be told apart)."""
     out = pane_text(pane_id)
     if out is None:
         return None
-    n = _squash(out).count(marker)
-    if PROMPT_MARK not in out:
-        return n, None
-    return n, marker in out.rsplit(PROMPT_MARK, 1)[1]
+    return _squash(out).count(marker), in_input_box(out, marker, agent)
 
 
 def screen_count(pane_id: str, marker: str) -> int | None:
@@ -699,7 +749,7 @@ def settle_unclear(state: dict, token: str, busy_before: bool | None, deadline: 
             idle = status in ("idle", "done")
             idle_seen = idle_seen or idle
             worked = worked or (status in ("working", "blocked") and busy_before is False)
-            got = screen_read(pane["pane_id"], token)
+            got = screen_read(pane["pane_id"], token, pane.get("agent"))
             if got is None:  # a pane just restored may not read yet: look again until the settle time is over
                 if time.monotonic() >= stop:
                     return "unknown", "the agent's screen cannot be read"
@@ -793,6 +843,34 @@ def deliver(state: dict, deadline: float) -> tuple[bool, str]:
         if verdict != "not_sent" or unclear >= UNCLEAR_TRIES:
             return False, f"{why} ({seen}; not tried again)" if verdict != "not_sent" else why
         time.sleep(min(POLL, max(0.0, deadline - time.monotonic())))
+
+
+def deliver_session(state: dict, deadline: float) -> tuple[bool, str]:
+    """Armed with --pane: type the line into the resumed conversation itself, once it is idle. grove open knows
+    worktrees only. The same evidence as in deliver, and typed again only when it certainly was not the first time."""
+    token = "resume-" + secrets.token_hex(3)
+    text = typed_line(token, write_prompt(state["prompt"]), state["prompt"])
+    tries, why = 0, "it did not come back in herdr"
+    while time.monotonic() < deadline:
+        pane = pick_pane(herdr_snapshot() or {}, state)
+        if pane is None or pane.get("agent_status") not in ("idle", "done"):
+            why = f"its agent is {pane.get('agent_status') or 'unknown'}: nothing was sent" if pane else "it is not in herdr: nothing was sent"
+            time.sleep(POLL)
+            continue
+        try:
+            r = subprocess.run(["herdr", "agent", "prompt", pane["pane_id"], text], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            said = "" if r.returncode == 0 else (r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[-1]
+        except (OSError, subprocess.TimeoutExpired) as e:
+            said = str(e)
+        verdict, seen = settle_unclear(state, token, False, deadline)
+        if verdict == "sent":
+            return True, seen
+        tries += 1
+        why = f"{said + ': ' if said else ''}{seen}"
+        if verdict != "not_sent" or tries >= UNCLEAR_TRIES:
+            return False, f"{why} (not tried again)"
+        time.sleep(POLL)
+    return False, f"gave up: {why}"
 
 
 def _terminated(signum, frame):
@@ -896,7 +974,7 @@ def _run(args) -> int:
                 started = True
             time.sleep(POLL)
         wait_restored(state, deadline)
-        sent, detail = deliver(state, deadline)
+        sent, detail = (deliver_session if state.get("target") == "session" else deliver)(state, deadline)
         result = "delivered" if sent else "failed"
     except SystemExit as e:
         _conclude(state, found, "failed", f"stopped (signal {e.code - 128}) before it finished" if isinstance(e.code, int) and e.code > 128 else "stopped before it finished", sent)
@@ -942,6 +1020,7 @@ def parser() -> argparse.ArgumentParser:
     a.add_argument("--repo", metavar="<repo>", help="the repo (with --folder); default: the worktree you are in")
     a.add_argument("--folder", metavar="<folder>", help="the worktree's folder (with --repo)")
     a.add_argument("--agent", metavar="<agent>", help="the agent kind; default: the one grove last started there")
+    a.add_argument("--pane", nargs="?", const="", metavar="<pane>", help="instead of a worktree: the agent conversation in this herdr pane (default: the pane you are in), wherever it works; herdr must resume it itself")
     a.add_argument("--preflight", action="store_true", help="run the preflight checks first and refuse to arm on a fail")
     a.set_defaults(fn=cmd_arm)
     pf = sub.add_parser("preflight", help="read-only checks that what should bring the machine back is in place")
