@@ -11,6 +11,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -326,6 +327,10 @@ def cmd_arm(args) -> int:
         if not path.is_dir():
             raise BootError(f"no worktree {path}.")
         target = {"repo": repo, "folder": folder, "agent": args.agent or recorded_agent(path), "session": own_session()}
+    if getattr(args, "agent_args", None) is not None:
+        from grove_aurora import agentargs  # imports this module
+
+        target = agentargs.arm_target(target, agentargs.parse(args.agent_args), args.agent)
     prompt = read_prompt(args)
     from grove_aurora import preflight  # imports this module: loaded here, not at the top
 
@@ -386,6 +391,7 @@ def status_data() -> dict:
     if armed:
         out.update({k: armed.get(k, "") for k in ("repo", "folder", "branch", "agent", "armed_at", "target", "session")})
         out["prompt"] = armed["prompt"]
+        out["agent_args"] = armed.get("agent_args") or []
         out["rebooted"] = armed["boot_id"] != now
     return out
 
@@ -401,6 +407,8 @@ def cmd_status(args) -> int:
         print("  " + ("the machine has rebooted since: `grove boot run` fires" if d["rebooted"] else "no reboot since: nothing fires yet"))
         first = d["prompt"].splitlines()[0]
         print(f"  prompt: {first[:100]}{'...' if len(first) > 100 or d['prompt'] != first else ''}")
+        if d["agent_args"]:
+            print(f"  agent arguments: {shlex.join(map(str, d['agent_args']))}")
     else:
         print("not armed")
     last = d["last"]
@@ -602,6 +610,7 @@ def consume() -> dict | None:
 def finish(state: dict, result: str, detail: str = "") -> None:
     rec = {**state, "result": result, "detail": detail, "fired_at": state.get("fired_at"), "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
     rec.pop("prompt", None)
+    rec.pop("agent_args", None)  # used once, forgotten with the arm
     _write_json(fired_file(), rec)
     log(f"{result}: {state['repo']}/{state['folder']}" + (f": {detail}" if detail else ""))
 
@@ -974,7 +983,17 @@ def _run(args) -> int:
                 started = True
             time.sleep(POLL)
         wait_restored(state, deadline)
+        note, not_applied = "", False
+        if state.get("agent_args"):
+            from grove_aurora import agentargs
+
+            note, not_applied = agentargs.apply(state, deadline)
+            log(note)
         sent, detail = (deliver_session if state.get("target") == "session" else deliver)(state, deadline)
+        if note:
+            detail = f"{detail}; {note}"
+        if not_applied and sent:
+            notify("Boot resume: agent arguments not applied", f"{named(state)}: it got its prompt, but {note}.")
         result = "delivered" if sent else "failed"
     except SystemExit as e:
         _conclude(state, found, "failed", f"stopped (signal {e.code - 128}) before it finished" if isinstance(e.code, int) and e.code > 128 else "stopped before it finished", sent)
@@ -1021,6 +1040,7 @@ def parser() -> argparse.ArgumentParser:
     a.add_argument("--folder", metavar="<folder>", help="the worktree's folder (with --repo)")
     a.add_argument("--agent", metavar="<agent>", help="the agent kind; default: the one grove last started there")
     a.add_argument("--pane", nargs="?", const="", metavar="<pane>", help="instead of a worktree: the agent conversation in this herdr pane (default: the pane you are in), wherever it works; herdr must resume it itself")
+    a.add_argument("--agent-args", metavar="<args>", help="options to bring the conversation back with (--agent-args=\"--model x\"): run restarts it with them; ones that may turn permission prompts off need `allow-args` first")
     a.add_argument("--preflight", action="store_true", help="run the preflight checks first and refuse to arm on a fail")
     a.set_defaults(fn=cmd_arm)
     pf = sub.add_parser("preflight", help="read-only checks that what should bring the machine back is in place")
@@ -1049,7 +1069,12 @@ def parser() -> argparse.ArgumentParser:
     i.set_defaults(fn=cmd_install)
     u = sub.add_parser("uninstall", help="remove the login hook")
     u.set_defaults(fn=cmd_uninstall)
-    from grove_aurora import deadman, plan, unlock
+    from grove_aurora import agentargs, deadman, plan, unlock
+
+    al = sub.add_parser("allow-args", help="let --agent-args turn an agent's permission prompts off, on this machine (a person's call)")
+    al.add_argument("agent", nargs="?", metavar="<agent>", help=f"{', '.join(agentargs.AGENTS)}; without it, what is allowed")
+    al.add_argument("--off", action="store_true", help="take the allowance back")
+    al.set_defaults(fn=agentargs.cmd_allow)
 
     pl = sub.add_parser("plan", help="multi-boot plan runner: run, status, record, reset")
     plan.add_subcommands(pl)
