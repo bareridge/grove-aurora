@@ -330,7 +330,7 @@ def cmd_arm(args) -> int:
     if getattr(args, "agent_args", None) is not None:
         from grove_aurora import agentargs  # imports this module
 
-        target = agentargs.arm_target(target, agentargs.parse(args.agent_args))
+        target = agentargs.arm_target(target, agentargs.parse(args.agent_args), args.agent)
     prompt = read_prompt(args)
     from grove_aurora import preflight  # imports this module: loaded here, not at the top
 

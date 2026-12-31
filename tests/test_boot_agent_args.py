@@ -24,6 +24,20 @@ a = sys.argv[1:]
 open(path("herdr.log"), "a").write(" ".join(a) + "\\n")
 s, o = load("state.json"), load("opts.json")
 def save(): json.dump(s, open(path("state.json"), "w"))
+def put(pid, ppid, name, argv):
+    p = os.path.join(os.environ["GROVE_AURORA_ROOTFS"], "proc", str(pid))
+    os.makedirs(p, exist_ok=True)
+    open(os.path.join(p, "stat"), "w").write("%d (%s) S %d 0 0" % (pid, name, ppid))
+    open(os.path.join(p, "cmdline"), "w").write("".join(x + "\\0" for x in argv))
+def wrapped(argv):
+    # A sandbox, then a script named like the agent, then the agent. Both wrappers carry everything typed.
+    inner = argv[:3] if o.get("wrapper_drops") else argv
+    if o.get("inner_adds"): inner = inner + ["--model", "big"]
+    chain = [(200, 100, "bwrap", ["bwrap", "--", "agy"] + argv[1:]), (201, 200, "agy", ["bash", "/usr/local/bin/agy"] + argv[1:]),
+             (202, 201, "agy", inner), (203, 202, "agy", ["agy", "server"])]
+    for c in chain: put(*c)
+    put(300, 100, "agy", ["agy", "--conversation", "conv-1", "--model", "big"])  # a background job of the shell
+    return [{{"name": n, "pid": i, "argv": v}} for i, _, n, v in chain[:o.get("in_front", 4)]]
 if a[:2] == ["status", "server"]:
     print("status: running")
 elif a[:2] == ["api", "snapshot"]:
@@ -37,6 +51,7 @@ elif a[:2] == ["api", "snapshot"]:
     print(json.dumps({{"result": {{"snapshot": {{"workspaces": [{{"workspace_id": "w1", "label": s.get("label", "Desk")}}], "panes": [pane]}}}}}}))
 elif a[:2] == ["pane", "process-info"]:
     procs = [{{"name": "agy", "pid": 200, "argv": s["argv"]}}] if s.get("argv") else [{{"name": "bash", "pid": 100, "argv": ["bash"]}}]
+    if s.get("argv") and o.get("wrapper"): procs = wrapped(s["argv"])
     print(json.dumps({{"result": {{"process_info": {{"shell_pid": 100, "foreground_process_group_id": 200 if s.get("argv") else 100, "foreground_processes": procs}}}}}}))
 elif a[:2] == ["pane", "send-text"]:
     s["input"] = a[3]; save()
@@ -51,7 +66,7 @@ elif a[:2] == ["pane", "run"]:
     if o.get("rejects") in argv:
         s.update(screen="error: unknown option")
     else:
-        if o.get("wrapper_drops"): argv = argv[:3]
+        if o.get("wrapper_drops") and not o.get("wrapper"): argv = argv[:3]
         session = "other" if o.get("opens_other") in argv else argv[2]
         s.update(argv=argv, session=None if o.get("reports_late") else session, status=o.get("status_after", "idle"), screen="welcome\\n>")
     save()
@@ -129,6 +144,7 @@ def test_arm_records_and_status_shows_them(pane, capsys):
     ("--model x -- y", "options only"),
     ("--conversation=other", "another conversation"),
     ("-c", "another conversation"),
+    ("--hub", "leave the terminal UI"),
 ])
 def test_arm_refuses(pane, capsys, text, message):
     allow(pane)
@@ -324,3 +340,66 @@ def test_a_worktree_holding_another_conversation_is_not_restarted(pane, monkeypa
     boot.main(RUN)
     assert "ran" not in pane.state and "pane send-text w1:p1 /exit" not in pane.lab.calls("herdr.log")
     assert pane.lab.calls("grove.log") and "another conversation" in pane.last()["detail"]
+
+
+@pytest.mark.parametrize("flag", ["--bg", "--background", "--cloud", "--cloud=x", "--desktop", "--tmux"])
+def test_claude_options_that_leave_the_terminal_are_refused_even_when_allowed(flag):
+    with pytest.raises(boot.BootError, match="leave the terminal UI"):
+        agentargs.check([flag], "claude")
+
+
+@pytest.mark.parametrize("status", ["blocked", "working"])
+def test_a_restarted_agent_that_asks_something_is_left_as_it_is(pane, monkeypatch, status):
+    allow(pane)
+    arm("--some-flag")
+    pane.opts(status_after=status)
+    pane.reboot(monkeypatch)
+    assert boot.main(RUN) == 1
+    s = pane.state
+    assert s["ran"] == ["agy --conversation conv-1 --some-flag"] and "prompts" not in s
+    assert pane.lab.calls("herdr.log").count("pane send-text w1:p1 /exit") == 1  # the restart's own, none after
+    last = pane.last()
+    assert last["result"] == "failed" and "left as it is" in last["detail"]
+    assert pane.told[0][0] == "Boot resume failed" and "left as it is" in pane.told[0][1]
+
+
+@pytest.mark.parametrize("timeout, restarted", [(200, False), (230, True)])
+def test_time_is_kept_for_the_plain_resume_and_the_prompt(pane, monkeypatch, timeout, restarted):
+    allow(pane)
+    arm("--no-such-flag")
+    pane.opts(rejects="--no-such-flag")
+    pane.reboot(monkeypatch)
+    assert boot.main(["run", "--no-network-check", "--timeout", str(timeout)]) == 0
+    assert len(pane.state["prompts"]) == 1 and ("ran" in pane.state) is restarted
+    assert ("WITHOUT" if restarted else "too little time") in pane.last()["detail"]
+
+
+@pytest.mark.parametrize("in_front", [4, 1])  # the whole chain in the foreground group, or the sandbox alone
+def test_the_arguments_are_looked_for_below_a_wrapper(pane, monkeypatch, in_front):
+    arm()
+    pane.opts(wrapper=True, in_front=in_front)
+    pane.reboot(monkeypatch)
+    assert boot.main(RUN) == 0 and "restarted with the arguments" in pane.last()["detail"] and pane.told == []
+
+
+@pytest.mark.parametrize("in_front", [4, 1])
+def test_a_wrappers_own_arguments_do_not_count(pane, monkeypatch, in_front):
+    arm()
+    pane.opts(wrapper=True, wrapper_drops=True, in_front=in_front)
+    pane.reboot(monkeypatch)
+    assert boot.main(RUN) == 0 and "does not show the arguments" in pane.last()["detail"] and pane.told
+
+
+def test_arguments_already_there_below_a_wrapper(pane, monkeypatch):
+    arm()
+    pane.opts(wrapper=True, inner_adds=True, in_front=1)
+    pane.reboot(monkeypatch)
+    assert boot.main(RUN) == 0 and "ran" not in pane.state and "already had" in pane.last()["detail"]
+
+
+def test_an_explicit_agent_that_does_not_match_is_refused(pane, monkeypatch, capsys):
+    worktree(pane, monkeypatch)
+    argv = ["arm", "--repo", "proj", "--folder", "GH-1-Thing", "--agent-args=--model big", "--agent"]
+    assert boot.main([*argv, "claude"]) == 1
+    assert "no claude conversation" in capsys.readouterr().err and not (pane.lab.state / "boot.json").exists()
+    assert boot.main([*argv, "agy"]) == 0

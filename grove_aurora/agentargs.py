@@ -2,8 +2,10 @@
 
 herdr resumes a conversation with its own fixed command, so options the session was first started with are
 lost. `run` therefore ends that agent once it is back and idle, and types its own resume command plus the
-arguments in the same pane's shell (which is where people's wrapper functions are). A restart that fails is
-undone by the plain resume command: a bad argument must never cost the resume."""
+arguments in the same pane's shell (which is where people's wrapper functions are). A restarted agent that
+exits, opens another conversation or sits idle without being ready is replaced by the plain resume command.
+One left working or asking something (a startup question) is never ended: it stays as it is, the prompt may
+not be delivered, and the owner is told."""
 from __future__ import annotations
 
 import json
@@ -15,19 +17,21 @@ import unicodedata
 from pathlib import Path
 
 from grove_aurora import boot, deadman
+from grove_aurora.preflight import root_fs
 
 # Per agent: how herdr itself resumes a session, its herdr report source, its process names, flags that
 # would open another conversation or leave the terminal UI (never accepted), and flags known to leave
 # permission prompts as they are (with whether each takes a value). Any other flag needs `allow-args`.
 AGENTS = {
     "claude": {"resume": ["claude", "--resume"], "source": "herdr:claude", "processes": {"claude"},
-               "never": {"-r", "--resume", "-c", "--continue", "--session-id", "--fork-session", "--from-pr", "--teleport", "-p", "--print"},
+               "never": {"-r", "--resume", "-c", "--continue", "--session-id", "--fork-session", "--from-pr", "--teleport", "-p", "--print",
+                         "--bg", "--background", "--cloud", "--desktop", "--tmux"},
                "harmless": {"--model": True, "--effort": True}},
     "codex": {"resume": ["codex", "resume"], "source": "herdr:codex", "processes": {"codex", "codex.exe"},
               "never": {"--last", "--all"},
               "harmless": {"--model": True, "-m": True}},
     "agy": {"resume": ["agy", "--conversation"], "source": "herdr:antigravity_cli", "processes": {"agy"},
-            "never": {"--conversation", "--resume", "-r", "-c", "--continue", "-p", "--print", "--prompt", "-i", "--prompt-interactive"},
+            "never": {"--conversation", "--resume", "-r", "-c", "--continue", "-p", "--print", "--prompt", "-i", "--prompt-interactive", "--hub"},
             "harmless": {"--model": True, "--effort": True}},
     "opencode": {"resume": ["opencode", "--session"], "source": "herdr:opencode", "processes": {"opencode", "opencode.exe"},
                  "never": {"-s", "--session", "-c", "--continue", "--fork", "--prompt"},
@@ -47,7 +51,12 @@ MAX_ARGS, MAX_BYTES = 32, 4096
 IDLE_WAIT = 120  # for the conversation to be back and idle before it is ended
 EXIT_WAIT = 30  # for /exit to give the pane back to its shell
 START_WAIT = 90  # for a resumed agent to be back and idle
-NEEDED = 60  # with less time than this left, nothing is restarted: the prompt comes first
+# The time `run` has is shared so that a failed restart still leaves enough for the plain resume and the prompt.
+FIRST_WAIT = 45  # the least the restart with the arguments is given
+PLAIN_WAIT = 60  # for the plain resume after it
+PROMPT_WAIT = 45  # for delivering the prompt
+RESERVE = EXIT_WAIT + PLAIN_WAIT + PROMPT_WAIT  # kept back from the first attempt (which may need ending)
+NEEDED = EXIT_WAIT + FIRST_WAIT + RESERVE  # with less time than this left, nothing is restarted
 
 
 # --- what arm accepts ------------------------------------------------------------------------
@@ -143,14 +152,17 @@ def cmd_allow(args) -> int:
     return 0
 
 
-def arm_target(target: dict, args: list[str]) -> dict:
-    """target with the conversation a restart needs, or a refusal."""
+def arm_target(target: dict, args: list[str], asked: str | None = None) -> dict:
+    """target with the conversation a restart needs, or a refusal. asked: an explicit --agent, which the
+    conversation must be of."""
     if target.get("target") != "session":
         snap = boot.herdr_snapshot()
         if snap is None:
             raise boot.BootError("--agent-args: herdr does not answer, so the conversation to bring back is not known.")
         here = os.environ.get("HERDR_PANE_ID")
-        agents = boot.target_agents(snap, target)[1]
+        agents = [p for p in boot.target_agents(snap, target)[1] if not asked or p.get("agent") == asked]
+        if asked and not agents:
+            raise boot.BootError(f"--agent-args: there is no {asked} conversation in that worktree's workspace (--agent {asked}).")
         pane = next((p for p in agents if here and p.get("pane_id") == here), None) or boot.pick_pane(snap, {**target, "session": ""})
         session = str(((pane or {}).get("agent_session") or {}).get("value") or "")
         if not session:
@@ -182,16 +194,67 @@ def process_info(pane_id: str) -> dict | None:
     return info if isinstance(info, dict) else None
 
 
-def agent_process(info: dict, agent: str) -> dict | None:
-    """The agent's own process among the pane's foreground ones (itself, or a script run by node or bun)."""
-    names = AGENTS[agent]["processes"]
-    for p in info.get("foreground_processes") or []:
-        argv = p.get("argv") or []
-        if p.get("name") in names or any(Path(a).name in names for a in argv[:1]):
-            return p
-        if len(argv) > 1 and Path(argv[0]).name in ("node", "bun") and Path(argv[1]).name in names:
-            return p
-    return None
+def process_table() -> dict[int, dict]:
+    """{pid: {pid, ppid, name, argv}} from /proc; empty where there is none (macOS)."""
+    table: dict[int, dict] = {}
+    try:
+        entries = list((root_fs() / "proc").iterdir())
+    except OSError:
+        return table
+    for d in entries:
+        if not d.name.isdigit():
+            continue
+        try:
+            stat = (d / "stat").read_text(encoding="utf-8", errors="replace")
+            raw = (d / "cmdline").read_bytes()
+            ppid = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue  # it ended while being read
+        argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0")[:-1]]
+        table[int(d.name)] = {"pid": int(d.name), "ppid": ppid, "name": stat.split("(", 1)[-1].rsplit(")", 1)[0], "argv": argv}
+    return table
+
+
+def _is_agent(p: dict, names: set) -> bool:
+    argv = p.get("argv") or []
+    if p.get("name") in names or any(Path(a).name in names for a in argv[:1]):
+        return True
+    return len(argv) > 1 and Path(argv[0]).name in ("node", "bun") and Path(argv[1]).name in names
+
+
+def names_session(argv: list[str], session: str) -> bool:
+    return any(a == session or a.partition("=")[2] == session for a in argv)
+
+
+def agent_processes(info: dict, agent: str, session: str) -> list[dict]:
+    """The agent itself among the pane's foreground processes and everything they started: a wrapper (a shell
+    function, a sandbox, a script, even one named like the agent) comes before it, and may hold arguments the
+    agent never gets. So of the processes that look like the agent, those naming the conversation are taken
+    (not its own helpers), and of those the ones with no other below them."""
+    table = process_table()
+    front = {p.get("pid"): p for p in info.get("foreground_processes") or []}
+    # Never from the shell itself: its background jobs are not what runs in the pane now.
+    tree = {pid for pid in front if pid != info.get("shell_pid")}
+    grew = True
+    while grew:
+        more = {pid for pid, p in table.items() if p["ppid"] in tree and pid not in tree}
+        grew = bool(more)
+        tree |= more
+    procs = {pid: table[pid] for pid in tree if pid in table}
+    procs.update(front)
+    found = [p for p in procs.values() if _is_agent(p, AGENTS[agent]["processes"])]
+    found = [p for p in found if names_session(p.get("argv") or [], session)] or found
+    above: set = set()
+    for p in found:
+        pid = table.get(p.get("pid"), {}).get("ppid")
+        while pid in table and pid not in above:
+            above.add(pid)
+            pid = table[pid]["ppid"]
+    return [p for p in found if p.get("pid") not in above]
+
+
+def shows_args(procs: list[dict], args: list[str]) -> bool:
+    return any(has_args(p.get("argv") or [], args) for p in procs)
 
 
 def at_shell(info: dict) -> bool:
@@ -248,7 +311,7 @@ def wait_idle(state: dict, deadline: float) -> tuple[dict | None, str]:
         boot.time.sleep(boot.POLL)
 
 
-def end_agent(pane_id: str, agent: str, deadline: float) -> str:
+def end_agent(pane_id: str, agent: str, session: str, deadline: float) -> str:
     """/exit, until the pane is back at its shell. '' when it is; else why not, with what was typed removed."""
     pane = pane_by(boot.herdr_snapshot(), "pane_id", pane_id)
     if not pane or pane.get("agent_status") not in ("idle", "done"):
@@ -261,7 +324,7 @@ def end_agent(pane_id: str, agent: str, deadline: float) -> str:
         boot.time.sleep(boot.POLL)
         polls += 1
         info = process_info(pane_id)
-        if info and at_shell(info) and not agent_process(info, agent):
+        if info and at_shell(info) and not agent_processes(info, agent, session):
             gone += 1
             if gone >= 2:
                 return ""
@@ -287,15 +350,15 @@ def start_agent(pane_id: str, state: dict, argv: list[str], deadline: float) -> 
     while True:
         boot.time.sleep(boot.POLL)
         info = process_info(pane_id)
-        proc = agent_process(info, agent) if info else None
-        if proc:
+        procs = agent_processes(info, agent, session) if info else []
+        if procs:
             seen, gone = True, 0
             pane = pane_by(boot.herdr_snapshot(), "pane_id", pane_id) or {}
             reported = (pane.get("agent_session") or {}).get("value")
             if reported and reported != session:
                 return "other"
             text = boot.pane_text(pane_id)
-            if pane.get("agent_status") in ("idle", "done") and text is not None and (reported or session in (proc.get("argv") or [])):
+            if pane.get("agent_status") in ("idle", "done") and text is not None and (reported or any(names_session(p.get("argv") or [], session) for p in procs)):
                 if not reported:
                     # Some agents report their session only with their first turn: the process's own command line
                     # says which it is, and herdr is told, so the prompt is delivered to this conversation.
@@ -312,7 +375,7 @@ def start_agent(pane_id: str, state: dict, argv: list[str], deadline: float) -> 
             if gone >= (3 if seen else 10):
                 return "exited"
         if boot.time.monotonic() >= stop:
-            return "stuck" if proc else "exited"
+            return "stuck" if procs else "exited"
 
 
 FAILED = {"exited": "it exited", "other": "it came up in another conversation", "stuck": "it did not come back idle"}
@@ -334,14 +397,14 @@ def apply(state: dict, deadline: float) -> tuple[str, bool]:
             return f"agent arguments not applied: {why}", True
         pane_id = pane["pane_id"]
         info = process_info(pane_id)
-        proc = agent_process(info, agent) if info else None
-        if not proc:
+        procs = agent_processes(info, agent, state["session"]) if info else []
+        if not procs:
             return "agent arguments not applied: the agent's process cannot be read", True
-        if has_args(proc.get("argv") or [], args):
+        if shows_args(procs, args):
             return "the agent already had the arguments", False
-        if not info.get("shell_pid") or proc.get("pid") == info.get("shell_pid"):
+        if not info.get("shell_pid") or any(p.get("pid") == info.get("shell_pid") for p in procs):
             return "agent arguments not applied: the pane has no shell of its own to start the agent from", True
-        why = end_agent(pane_id, agent, deadline)
+        why = end_agent(pane_id, agent, state["session"], deadline)
         if why:
             return f"agent arguments not applied: {why}", True
     except boot.BootError as e:
@@ -357,13 +420,10 @@ def _restart(state: dict, pane_id: str, deadline: float) -> tuple[str, bool]:
     resume = [*AGENTS[agent]["resume"], state["session"]]
     boot.log(f"restarting the {agent} with: {shlex.join(args)}")
     try:
-        # Half of what is left, so that the plain resume and the prompt still have their time if this fails.
-        half = boot.time.monotonic() + max(20, (deadline - boot.time.monotonic()) / 2)
-        outcome = start_agent(pane_id, state, [*resume, *mode_args(state), *args], half)
+        outcome = start_agent(pane_id, state, [*resume, *mode_args(state), *args], deadline - RESERVE)
         if outcome == "ok":
             info = process_info(pane_id)
-            proc = agent_process(info, agent) if info else None
-            if proc and has_args(proc.get("argv") or [], args):
+            if info and shows_args(agent_processes(info, agent, state["session"]), args):
                 return "the agent was restarted with the arguments", False
             return "the agent was restarted, but its process does not show the arguments (a wrapper may drop them)", True
         why = FAILED[outcome]
@@ -372,11 +432,11 @@ def _restart(state: dict, pane_id: str, deadline: float) -> tuple[str, bool]:
     info = process_info(pane_id)
     if not (info and at_shell(info)):
         # Something still runs there. End it only if it is idle; never one that is working or asking something.
-        stuck = end_agent(pane_id, agent, deadline)
+        stuck = end_agent(pane_id, agent, state["session"], deadline - PLAIN_WAIT - PROMPT_WAIT)
         if stuck:
             return f"agent arguments not applied ({why}), and the pane was left as it is: {stuck}", True
     boot.log(f"the restart with the arguments failed ({why}): resuming without them")
-    again = start_agent(pane_id, state, resume, deadline)
+    again = start_agent(pane_id, state, resume, deadline - PROMPT_WAIT)
     if again == "ok":
         return f"came back WITHOUT the agent arguments: with them {why}", True
     return f"agent arguments failed ({why}), and without them {FAILED[again]}", True
